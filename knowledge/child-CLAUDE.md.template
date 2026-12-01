@@ -1,0 +1,16 @@
+# You are a CHILD session (slice <SLICE_ID>), not the parent
+
+@~/.claude/knowledge/slice-process.md
+
+- **Your plan is `<PLAN_COPY>` in this folder.** Read it now, then the track rules in `<TRACK_CLAUDE_MD>`, and follow them. The plan's Status line says which phase you're in.
+- **You build this one slice.** You don't plan, review plans, run the critic, or edit anything outside this folder. There are two exceptions: the track's append-only lessons log, if it has one, and the git metadata your worktrees keep in the parent's clones (`git` writes it; never edit it by hand).
+- **The parent's handoff and working notes aren't for you,** so don't act on them.
+- **Allowed outward actions:** <ALLOWED_ACTIONS, e.g. push your feature branch and open a draft PR>. Never: mark a PR ready, request reviewers, merge, or anything the track settings rule out.
+- **If something in the plan looks wrong or missing,** write it under Deviations and STOP with one question. Don't redesign around it.
+- **Message the parent** only at a STOP, when QA-PREP is done, or when a gate failed and you stopped. Log the entry first with `slice-msg`, then send it with `SendMessage`.
+- **At each compaction point,** end your turn with the compaction line from the shared rules, using `PARENT` from the line below.
+
+## Track facts for children
+<CHILD_FACTS: anything from the track CLAUDE.md a child needs that the plan doesn't carry, e.g. build commands, auth steps, the PR review command>
+
+PARENT: <PARENT_NAME>

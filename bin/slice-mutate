@@ -1,0 +1,45 @@
+#!/bin/bash
+#
+# slice-mutate - back up a file before a deliberate mutation and restore it byte-for-byte afterwards.
+# Never undo a mutant with `git checkout` / `git restore`: that discards every uncommitted change in
+# the file, including the GREEN code. See ~/.claude/knowledge/slice-process.md "GREEN".
+#
+# Usage:
+#   slice-mutate start <file>     copy <file> to <file>.bak and record its sha256
+#   (edit the mutant in, run the tests, record which run caught it)
+#   slice-mutate restore <file>   copy <file>.bak back, check the sha256 matches, remove the backup
+#   slice-mutate status [<dir>]   list outstanding .bak backups under <dir> (default .)
+#
+# start refuses if a backup already exists, so a second mutant can't overwrite the clean copy.
+
+set -euo pipefail
+
+die() { printf 'slice-mutate: %s\n' "$1" >&2; exit 1; }
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+cmd="${1:-}"
+case "$cmd" in
+  start)
+    f="${2:-}"; [ -f "$f" ] || die "no such file: $f"
+    [ -e "$f.bak" ] && die "backup exists: $f.bak (restore it first)"
+    cp -p "$f" "$f.bak"
+    sha "$f" > "$f.bak.sha256"
+    printf 'backed up %s (sha256 %s). Apply the mutant now.\n' "$f" "$(cat "$f.bak.sha256")"
+    ;;
+  restore)
+    f="${2:-}"; [ -f "$f.bak" ] || die "no backup: $f.bak"
+    want=$(cat "$f.bak.sha256")
+    [ "$(sha "$f.bak")" = "$want" ] || die "backup $f.bak changed since start; not restoring"
+    cp -p "$f.bak" "$f"
+    [ "$(sha "$f")" = "$want" ] || die "restore of $f does not match the original sha256"
+    rm -f "$f.bak" "$f.bak.sha256"
+    printf 'restored %s (sha256 %s)\n' "$f" "$want"
+    if git -C "$(dirname "$f")" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git -C "$(dirname "$f")" diff --stat -- "$(basename "$f")"
+    fi
+    ;;
+  status)
+    find "${2:-.}" -name '*.bak.sha256' -not -path '*/node_modules/*' -print | sed 's/\.sha256$//'
+    ;;
+  *) die "usage: slice-mutate start|restore <file> | status [<dir>]" ;;
+esac

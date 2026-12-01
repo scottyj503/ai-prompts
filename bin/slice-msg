@@ -1,0 +1,43 @@
+#!/bin/bash
+#
+# slice-msg - append an entry to a slice folder's MESSAGES.md (append-only log).
+# See ~/.claude/knowledge/slice-process.md "Messaging between parent and children".
+#
+# Usage:
+#   slice-msg <slice-dir> <from> <to> <note> <exact text sent> [<section, e.g. §5.3>]
+#   slice-msg --failed <slice-dir> <error text>
+#
+# The first form appends:
+#   - <UTC yyyy-mm-dd HH:MMZ> · <from> → <to> · <note>
+#     "<exact text>" (→ <section>)
+# The second form appends "  · SEND FAILED: <error>" under the last entry.
+# The file is only ever appended to; a PreToolUse hook blocks Edit on MESSAGES.md.
+
+set -euo pipefail
+
+die() { printf 'slice-msg: %s\n' "$1" >&2; exit 1; }
+
+if [ "${1:-}" = "--failed" ]; then
+  [ $# -eq 3 ] || die "usage: slice-msg --failed <slice-dir> <error text>"
+  f="$2/MESSAGES.md"
+  [ -f "$f" ] || die "no $f to mark"
+  printf '  · SEND FAILED: %s\n' "$3" >> "$f"
+  exit 0
+fi
+
+[ $# -ge 5 ] && [ $# -le 6 ] || die "usage: slice-msg <slice-dir> <from> <to> <note> <text> [<section>]"
+dir="$1"; from="$2"; to="$3"; note="$4"; text="$5"; section="${6:-}"
+[ -d "$dir" ] || die "not a directory: $dir"
+f="$dir/MESSAGES.md"
+
+if [ ! -f "$f" ]; then
+  printf '# Messages (append-only; write with slice-msg)\n\n' > "$f"
+fi
+
+ts=$(date -u '+%Y-%m-%d %H:%MZ')
+ref=""
+[ -n "$section" ] && ref=" (→ $section)"
+# Escape embedded double quotes so the quoted text stays one unit.
+esc=${text//\"/\\\"}
+printf -- '- %s · %s → %s · %s\n  "%s"%s\n' "$ts" "$from" "$to" "$note" "$esc" "$ref" >> "$f"
+printf 'appended to %s\n' "$f"

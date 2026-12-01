@@ -1,0 +1,45 @@
+#!/bin/bash
+#
+# slice-snap - snapshot a plan before review, and diff it for the diff-only re-verify.
+# The plan folders are not git repos, so the snapshot is the only record of what reviewers saw.
+# See ~/.claude/knowledge/slice-process.md "Plan review".
+#
+# Usage:
+#   slice-snap save <plan.md> [<snapshot path>]   default snapshot: <plan.md>.fc1.md
+#   slice-snap diff <plan.md> [<snapshot path>]   prints `diff -u <snapshot> <plan>`; exit 0 either way
+#
+# save refuses to overwrite an existing snapshot (pass --force as the last argument to replace it),
+# because replacing it silently would make the re-verify diff miss changes.
+
+set -euo pipefail
+
+die() { printf 'slice-snap: %s\n' "$1" >&2; exit 1; }
+
+cmd="${1:-}"; plan="${2:-}"
+[ -n "$cmd" ] && [ -n "$plan" ] || die "usage: slice-snap save|diff <plan.md> [<snapshot>] [--force]"
+[ -f "$plan" ] || die "no such plan: $plan"
+
+snap="$plan.fc1.md"
+force=no
+for a in "${@:3}"; do
+  case "$a" in
+    --force) force=yes ;;
+    *) snap="$a" ;;
+  esac
+done
+
+case "$cmd" in
+  save)
+    if [ -e "$snap" ] && [ "$force" != yes ]; then
+      die "snapshot exists: $snap (pass --force to replace it)"
+    fi
+    mkdir -p "$(dirname "$snap")"
+    cp -p "$plan" "$snap"
+    printf 'saved %s (sha256 %s)\n' "$snap" "$(shasum -a 256 "$snap" | cut -d' ' -f1)"
+    ;;
+  diff)
+    [ -f "$snap" ] || die "no snapshot: $snap (run slice-snap save first)"
+    diff -u "$snap" "$plan" || true
+    ;;
+  *) die "unknown command: $cmd (save|diff)" ;;
+esac
