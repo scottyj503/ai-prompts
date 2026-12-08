@@ -413,7 +413,7 @@ Commands are slash commands invoked as `/command-name` (or `/command-name <argum
 | `/getConfluencePage <page-id\|url\|title>` | Fetch and render a Confluence page as markdown (optional `--prompt` for analysis) |
 | `/getPRComments <pr-number>` | Fetch GitHub PR comments and analyze codebase in context (optional `--author` filter) |
 | `/review <pr-number>` | Run four parallel reviewers (functional, quality, performance, security) on a PR via hand-dispatched Agent calls and submit a GitHub review with inline comments |
-| `/review1 <pr-number> [--out <path>] [--no-post]`<br>`/review1 --update [<pr-number>] [<report-path>]` | Run six reviewers (the four above + ADR + data-side-effects) via the `review1-fanout` Workflow script, adversarially verify each CRITICAL/HIGH finding with a skeptic agent, then submit a GitHub review. `--out` writes the full review (frontmatter + every finding, verification, and refutation) to a markdown file; `--no-post` stops there without touching GitHub, for reviewing your own PRs into a file another process consumes. Requires the Workflow tool; falls back to telling you to run `/review` |
+| `/review1 <pr-number> [--out <path>] [--no-post]`<br>`/review1 --update [<pr-number>] [<report-path>]` | Run six reviewers (the four above + ADR + data-side-effects) via the `review1-fanout` Workflow script, adversarially verify each CRITICAL/HIGH finding with a skeptic agent, then submit a GitHub review. Each run also scores the PR's risk 1-5 with `bin/risk-score`, before and after the reviewers (information only; the final block goes in the review body; see `bin/` below). `--out` writes the full review (frontmatter + every finding, verification, and refutation) to a markdown file; `--no-post` stops there without touching GitHub, for reviewing your own PRs into a file another process consumes. Requires the Workflow tool; falls back to telling you to run `/review` |
 | `/codereview <pr-number>` | Pull down a PR and run the code-quality-reviewer agent on it |
 | `/codeReviewUpdate <commit-sha>` | Re-review after changes have been made to a PR |
 | `/create-pr` | Add, commit, push, and create a pull request via GitHub CLI |
@@ -438,7 +438,7 @@ Commands are slash commands invoked as `/command-name` (or `/command-name <argum
 
 ## Workflow Scripts & Knowledge
 
-Two directories support `/review1` and `/trueup-all` and are intended to grow.
+Three directories support `/review1` and `/trueup-all` and are intended to grow.
 
 ### `workflows/`
 
@@ -446,7 +446,7 @@ Plain JavaScript scripts executed by Claude Code's built-in **Workflow** tool. T
 
 | Script | Purpose |
 |--------|---------|
-| `review1-fanout.js` | Six specialist reviewers in parallel with schema-validated findings, dedup by `file:line` with source merging, then one skeptic agent per CRITICAL/HIGH finding (cap 10) returning `CONFIRMED`, `REFUTED`, or `DOWNGRADE`. Returns `{ actionable, informational, refuted, reviewersSkipped, verify }`. |
+| `review1-fanout.js` | Six specialist reviewers in parallel with schema-validated findings, dedup by `file:line` with source merging, then one skeptic agent per CRITICAL/HIGH finding (cap 10) returning `CONFIRMED`, `REFUTED`, or `DOWNGRADE`. Returns `{ actionable, informational, refuted, reviewersSkipped, verify, recheck, files }`; `files` is the reviewed list, which `bin/risk-score --fanout` compares with the diff. |
 | `trueup-all.js` | One agent per bounded context runs the true-up procedure from `~/code/fb/<context>/architecture/CLAUDE.md` (pull reference clones, check GitHub drift, document new contracts in `ARCHITECTURE.md`), then an independent verifier re-runs that CLAUDE.md's completeness checks; a failed verification gets one repair agent and one re-verify, and anything still open is carried forward to the next run rather than failed (the command runs daily). Returns `{ date, fbRoot, summary, results }`. Invoked by `/trueup-all`. |
 
 `review1-fanout.js` args (passed by `/review1` as a JSON object):
@@ -481,6 +481,20 @@ Design notes, decided when porting from srhoton/dotfiles PR #53:
 - No per-agent verdict: judgment is per-finding. The review action defaults to "Comment" regardless of findings, so the developer can fix or refute; a verified CRITICAL prints a nudge toward "Request changes" but does not change the default.
 - CRITICAL, HIGH, and MEDIUM findings are pre-selected for posting; LOW is opt-in. MEDIUM is not skeptic-verified and is labeled as such in the selection list.
 - When CRITICAL/HIGH findings exceed the cap, the ones verified first are those more reviewers agreed on.
+- The risk score (added 2026-12-08, ported from srhoton/dotfiles PR #97) is information only. It never changes which reviewers run, which findings are pre-selected, or the "Comment" default, and it goes in the terminal and the report file. It also goes in the GitHub review body with the accepted comments (never on its own), and a `risk:N` label is applied if the repo already has those labels; never created. This matches srhoton/dotfiles `/reviewit`.
+
+### `bin/`
+
+Deterministic helper scripts that commands run in the main loop: no model, so they cost nothing and give the same answer for the same input. `/review1` calls them as `~/.claude/bin/<name>`, so the directory is linked as a whole (see Installation). The risk-score set below is copied from srhoton/dotfiles `.claude/bin/`; Python 3 standard library only.
+
+| Script | Purpose |
+|--------|---------|
+| `risk-score` | A 1-5 risk rating for a change, from four dimensions scored 1-5: **hot** (fan-in, 90-day churn, entry points, shared libs, and prod Lambda traffic with `--live`), **complexity** (lines changed, file/dir spread, branch tokens added, nesting depth), **config** (Terraform, app config, env vars, dependency manifests, schemas) and **review gap** (test ratio, untested files, diff size; with `--fanout` skipped reviewers, open findings, refuted ratio and diff files outside the reviewed list; with `--pr` unresolved threads, approvals and a moved PR head). Score = max(weighted mean, highest dim - 1); a dim it cannot compute counts as 3, so missing data never lowers the score. `--md` prints the block `/review1` shows; `--help` documents every flag. |
+| `pr-context` | Reads a PR's state through `gh` (threads, reviews, checks, diff). `risk-score --pr` uses its `--json` output. |
+| `aws-target` | Resolves and checks the AWS profile for an env (`eval "$(aws-target prod)"`). `risk-score --live` uses it for its read-only prod CloudWatch query. |
+| `lib/*.py` | Shared modules: `diff_scope` (base resolution, diff reading), `fanout_result` (reads a workflow result file), `numbered_diff`, `pr_feedback`. |
+
+Tests: `bash bin/tests/<script>.sh` (`risk-score`, `pr-context`, `aws-target`). They use stub `git`/`gh`/`aws` commands and touch no network. Three upstream cross-checks against files not ported here (`review-fanout.js`, `review-signals`, `pr-review-post`) are re-pointed at `review1-fanout.js` or skipped. The `slice-*` scripts in `bin/` are unrelated to `/review1`.
 
 ### `knowledge/`
 
@@ -519,7 +533,7 @@ cp skills/*.md ~/.claude/skills/
 
 ### Symlinks (Recommended for a Single Machine)
 
-Symlinking keeps `~/.claude` in sync with this repo without re-copying. Agents, commands, and skills are linked per file; `workflows/` and `knowledge/` are linked as whole directories because the paths inside `/review1` reference them as `~/.claude/workflows/...` and `~/.claude/knowledge/...`.
+Symlinking keeps `~/.claude` in sync with this repo without re-copying. Agents, commands, and skills are linked per file; `workflows/`, `knowledge/` and `bin/` are linked as whole directories because the paths inside `/review1` reference them as `~/.claude/workflows/...`, `~/.claude/knowledge/...` and `~/.claude/bin/...`.
 
 ```bash
 REPO=$(pwd)
@@ -528,7 +542,10 @@ for f in commands/*.md; do ln -sf "$REPO/$f" ~/.claude/commands/; done
 for f in skills/*.md;   do ln -sf "$REPO/$f" ~/.claude/skills/;   done
 ln -sfn "$REPO/workflows" ~/.claude/workflows
 ln -sfn "$REPO/knowledge" ~/.claude/knowledge
+ln -sfn "$REPO/bin"       ~/.claude/bin
 ```
+
+The copy-based installs above skip `bin/`, so `/review1` there prints that `risk-score` is missing and carries on without a score. To get it, copy or link `bin/` to `~/.claude/bin`.
 
 Note: Claude Code loads the agent registry at session start. A newly linked agent is not available to the Workflow tool until a new session begins; `review1-fanout.js` logs it under `reviewersSkipped` rather than failing.
 

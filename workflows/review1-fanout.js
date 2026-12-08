@@ -344,4 +344,6 @@ return {
   reviewersSkipped,
   verify: { cap: VERIFY_CAP, unverifiedBeyondCap: unverified.length, skeptic: skepticDesc },
   recheck,
+  // The reviewed list, so bin/risk-score --fanout can flag diff files no reviewer covered.
+  files,
 }

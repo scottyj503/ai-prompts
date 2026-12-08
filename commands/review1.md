@@ -1,10 +1,10 @@
 ---
 description: Run six parallel reviewers on a PR via the review1-fanout Workflow, adversarially verify CRITICAL/HIGH findings, and submit a GitHub review with inline comments
 argument-hint: "<pr-number> [--out <path>] [--no-post] | --update [<pr-number>] [<report-path>]"
-allowed-tools: Bash(gh:*), Bash(git:*), Bash(date:*), Bash(mkdir:*), Read, Write, Glob, Grep, Workflow, AskUserQuestion
+allowed-tools: Bash(gh:*), Bash(git:*), Bash(date:*), Bash(mkdir:*), Bash(~/.claude/bin/risk-score:*), Read, Write, Glob, Grep, Workflow, AskUserQuestion
 ---
 
-You are a comprehensive PR reviewer. Your job is to review the PR named in `$ARGUMENTS`, present all findings grouped by severity, optionally write the full review to a markdown file, and give the user control over which findings get posted as a GitHub review.
+You are a comprehensive PR reviewer. Your job is to review the PR named in `$ARGUMENTS`, rate its risk, present all findings grouped by severity, optionally write the full review to a markdown file, and give the user control over which findings get posted as a GitHub review.
 
 **Arguments.** Parse `$ARGUMENTS` as: the PR number (first token), then optional flags. The PR number is required for a first review. In `--update` mode it may be omitted: use the PR number from the earlier `/review1` run in this session, or from the report file's `pr` frontmatter field if a report path is given. If neither source has one, ask.
 - `--out <path>` — write the complete review report to this path after Step 3 (see Step 3.5). If `<path>` is an existing directory, write `<path>/review-PR<number>.md` inside it. A relative path resolves against the current working directory. Parent directories are created if missing.
@@ -55,7 +55,7 @@ Run these commands to gather PR info:
 REPO=$(gh repo view --json owner,name --jq '.owner.login + "/" + .name')
 
 # Get PR details
-gh pr view <number> --json title,body,headRefName,headRefOid,files
+gh pr view <number> --json title,body,baseRefName,headRefName,headRefOid,files
 
 # Save the full diff to a file — it is passed to the workflow BY PATH, never inline
 gh pr diff <number> > <scratch>/review1-PR<number>.diff
@@ -63,7 +63,7 @@ gh pr diff <number> > <scratch>/review1-PR<number>.diff
 
 `<scratch>` is the session scratchpad directory from your system prompt, as an absolute path. Never use `/tmp`: the sandbox blocks writes there. If the session has no scratchpad, use `<repo root>/.scratch/` and check it is gitignored first (add it to `.git/info/exclude` if not). Use the same literal path everywhere below where `<scratch>` appears.
 
-Save the PR title, body, head SHA, and list of changed files for use in later steps. Do not read the diff file into context; the reviewers read it themselves. Then checkout the PR and record the absolute repo root:
+Save the PR title, body, base branch, head SHA, and list of changed files for use in later steps. Do not read the diff file into context; the reviewers read it themselves. Then checkout the PR and record the absolute repo root:
 
 ```bash
 gh pr checkout <number>
@@ -71,6 +71,21 @@ git rev-parse --show-toplevel
 ```
 
 **Do NOT pre-read changed files.** The reviewers have Read, Glob, and Grep tools and fetch exactly what they need. Pre-stuffing file contents wastes tokens and provides no benefit.
+
+---
+
+## Step 1.5: Pre-review risk score
+
+Score the change before the reviewers run. `~/.claude/bin/risk-score` is deterministic (git, regexes and file counts, no model), so it costs nothing and the same diff always scores the same:
+
+```bash
+git fetch origin <baseRefName>
+~/.claude/bin/risk-score -C <repo root> --base origin/<baseRefName> --md
+```
+
+The fetch plus `origin/` make the base the remote tip, not a stale local branch of the same name. The block gives a 1-5 score, the four dimensions (hot path, complexity, config, review gap) and up to three drivers. Show it to the user in one short block and keep it as the **pre-review score**. A dimension listed as `unknown` counts as 3 (never as low risk), so report it rather than hiding it. Add `--live` only when the user asks for it on a Lambda service repo: it runs a read-only prod CloudWatch query through `aws-target prod`, and if that reports live as unknown (no SSO session, no such function), carry on, since it never lowers the score.
+
+The score is information. It doesn't gate the review, change which reviewers run, change which findings are pre-selected, or change the review action default. If `risk-score` is missing or exits non-zero, say so in one line and continue without it.
 
 ---
 
@@ -102,7 +117,16 @@ It returns `{ actionable, informational, refuted, reviewersSkipped, verify, rech
 
 If the Workflow call itself errors, report the error and stop. Do not retry with hand-dispatched agents.
 
-**Remember for later in this session:** the PR number, the reviewed head SHA, the review timestamp (`date -u +%Y-%m-%dT%H:%M:%SZ`, taken now), the `--out` path if any, the displayed finding numbers (A1…, I1…, R1…), and after Step 6 the finding-to-comment-ID map. The Follow-up section needs all of them.
+**Save the result and compute the final risk score.** `Write` the returned object, exactly as returned, as JSON to `<scratch>/review1-PR<number>-fanout.json`. Then score again with the review's results and the PR's state:
+
+```bash
+~/.claude/bin/risk-score -C <repo root> --base origin/<baseRefName> \
+  --fanout <scratch>/review1-PR<number>-fanout.json --pr <number> -R <owner/repo> --md
+```
+
+`--fanout` adds skipped reviewers, open actionable findings, the refuted ratio and any diff file not in the reviewed `files` list. `--pr` adds unresolved review threads and human approvals, and forces the review gap to 5 if the PR head moved past the checked-out SHA during the review (say so: the review covers an older commit). Keep this block as the **final score**.
+
+**Remember for later in this session:** the PR number, the base branch, the reviewed head SHA, the pre-review and final risk scores, the review timestamp (`date -u +%Y-%m-%dT%H:%M:%SZ`, taken now), the `--out` path if any, the displayed finding numbers (A1…, I1…, R1…), and after Step 6 the finding-to-comment-ID map. The Follow-up section needs all of them.
 
 ---
 
@@ -122,6 +146,8 @@ I2  MEDIUM   | src/model/User.java:12    | Status write lacks condition expressi
 ## Refuted by verification (do not post — spot-check)
 R1  HIGH     | src/service/Bar.java:88   | <original description>                      | adr                | <refutation>
 ```
+
+Print the final risk block above the tables, headed `## Risk: <score>/5`. If the final score is higher than the pre-review one, add one line saying which drivers raised it.
 
 Rules:
 - The **Refuted** section is mandatory. If nothing was refuted, print the header followed by `none`.
@@ -152,6 +178,7 @@ reviewers: [functional, quality, performance, security, adr, data-side-effects]
 reviewers_skipped: [<from reviewersSkipped, or empty>]
 verify: { cap: <n>, unverified_beyond_cap: <n>, skeptic: "<verify.skeptic>" }
 counts: { actionable: <n>, informational: <n>, downgraded: <n>, refuted: <n> }
+risk: { pre: <n>, final: <n> }
 posted: pending
 ---
 
@@ -170,6 +197,12 @@ Files reviewed (<n>):
 | Refuted by verification | <n> |
 
 <If reviewers_skipped is non-empty: one line naming them.>
+
+## Risk
+
+Pre-review: <n>/5. Final: <n>/5.
+
+<the final risk-score --md block, verbatim>
 
 ## Actionable Findings
 
@@ -241,6 +274,8 @@ LOW (not selected — pick individually if desired):
 [ ] I3 LOW      | src/index.ts:7            | Import line exceeds 200 chars               | quality
 ```
 
+Below the list, show the final risk block from Step 2. It goes out in the review body with whatever comments the user accepts (Step 6), so the user sees it before it is posted.
+
 Then use `AskUserQuestion` to select findings:
 - Question: "Which comments would you like to post as a review on PR #<number>? (CRITICAL/HIGH/MEDIUM pre-selected)"
 - Options:
@@ -293,6 +328,8 @@ gh api repos/{owner}/{repo}/pulls/{number}/reviews/<review_id>/comments --jq '.[
 
 Keep the `finding ID → comment ID` map; it goes into the Posting Record and drives reply matching in the Follow-up.
 
+**Risk score in the body.** Append two newlines and the final `risk-score --md` block from Step 2, verbatim, to `body`, whatever the review action (Comment, Approve or Request changes). It goes out only with accepted comments: if the user chose "Skip all", post nothing, not even the block. If `risk-score` failed, post the body without it and don't mention it.
+
 Where `<EVENT>` maps from the user's chosen verdict:
 - "Comment" → `"COMMENT"`
 - "Approve" → `"APPROVE"`
@@ -316,7 +353,9 @@ _A4 · Source: reviewer-name_"
 
 ---
 
-Print a summary: "Submitted review on PR #<number> with N inline comments (verdict: VERDICT). Posted M fallback comments. Skipped K findings. R findings refuted by verification (not posted)."
+**Label (optional):** only if the repo already has a `risk:N` label for the final score (`gh label list -R <owner/repo> --search risk:`), apply it with `gh pr edit <number> -R <owner/repo> --add-label risk:N --remove-label <any other risk:* label on the PR>`. Never create the label. If it is missing, say so in the summary as a suggested next step. Skip this when nothing was posted.
+
+Print a summary: "Submitted review on PR #<number> with N inline comments (verdict: VERDICT, risk N/5). Posted M fallback comments. Skipped K findings. R findings refuted by verification (not posted)." Add the label result: applied `risk:N`, or "no risk:* labels in this repo".
 
 **If `--out` was given**, update the report file to record what happened: replace `posted: pending` in the frontmatter with `posted: <COMMENT|APPROVE|REQUEST_CHANGES|skipped>`, and replace the `## Posting Record` body with the review URL (from the `gh api` response's `html_url`), the verdict, the review's `id`, the timestamp, and one line per posted finding in the form `A1 → inline comment <comment_id>` or `A4 → general comment <comment_id>`, followed by the list of skipped finding IDs. If the user chose "Skip all", record `posted: skipped` and "Not posted — user skipped." The comment IDs are what the Follow-up uses to find the author's replies.
 
@@ -376,12 +415,22 @@ Same workflow `name` (`review1-fanout`); `args`:
 - `priorFindings`: the F2 list
 - `skepticModel` / `skepticEffort`: same as the original run, if any were given
 
+After the workflow returns, re-score the whole PR at the new head:
+
+```bash
+git fetch origin <baseRefName>
+~/.claude/bin/risk-score -C <repo root> --base origin/<baseRefName> --pr <number> -R <owner/repo> --md
+```
+
+Don't pass `--fanout` here. The follow-up workflow reviewed only the files changed since the last review, so its `files` list would make every other file in the PR look unreviewed, and its findings miss the prior ones still open.
+
 The workflow adds a **Recheck** phase (one agent per prior finding, cap 10) before the normal six-reviewer fan-out on the changed files. Each recheck returns `status` RESOLVED, OPEN, or WITHDRAWN with cited evidence, and `authorResponse` NONE, FIX_CLAIMED, REBUTTAL, DEFERRED, or QUESTION. A fix claim the code does not bear out stays OPEN; a rebuttal the code confirms becomes WITHDRAWN. New findings that land on a prior finding's file:line carry `matchesPrior: "<id>"`.
 
 ### F4. Display the reconciliation
 
 ```
 ## Follow-up: <reviewed_sha> → <new sha>  (<n> files changed)
+Risk: <previous final>/5 → <new>/5  <top driver if it changed>
 
 ## Prior findings
 A1  CRITICAL | .claude/bin/mutation-probe:48 | RESOLVED  | FIX_CLAIMED | <reason>
@@ -410,8 +459,8 @@ Rules:
 
 ### F5. Report file and posting
 
-- If the original run used `--out`, rewrite the same file: update `head_sha` and `reviewed_at` in the frontmatter, add `followups: [<new sha>]` (append on each follow-up), set each prior finding's section to include a `**Status (<new sha>):** RESOLVED|OPEN|WITHDRAWN — <reason>` line and, when the author replied, an `**Author response:** <FIX_CLAIMED|REBUTTAL|DEFERRED|QUESTION> — "<reply, quoted>"` line above it, and append the new findings under the existing A/I/R sections with their continued numbers. The file must still contain every finding ever raised on this PR.
-- Then run Steps 4–6 on the **new** findings only, with the same defaults (CRITICAL/HIGH/MEDIUM pre-selected, action defaults to Comment). Do not re-post prior findings.
+- If the original run used `--out`, rewrite the same file: update `head_sha` and `reviewed_at` in the frontmatter, add `followups: [<new sha>]` (append on each follow-up), set `risk.final` to the new score and add a `**Follow-up <new sha>:** <n>/5` line with its block under `## Risk`, set each prior finding's section to include a `**Status (<new sha>):** RESOLVED|OPEN|WITHDRAWN — <reason>` line and, when the author replied, an `**Author response:** <FIX_CLAIMED|REBUTTAL|DEFERRED|QUESTION> — "<reply, quoted>"` line above it, and append the new findings under the existing A/I/R sections with their continued numbers. The file must still contain every finding ever raised on this PR.
+- Then run Steps 4–6 on the **new** findings only, with the same defaults (CRITICAL/HIGH/MEDIUM pre-selected, action defaults to Comment). Do not re-post prior findings. The body carries the follow-up's re-scored block from F3 under the same rule as Step 6, and the label step re-runs with the new score.
 - **Threaded replies on prior findings** are offered separately, after the new-findings selection, as a second `AskUserQuestion` with none pre-selected. Candidates: each WITHDRAWN finding (a short acknowledgement that the author was right, with the agent's reason), each OPEN finding whose author response was FIX_CLAIMED or REBUTTAL (the counter-evidence, cited), and each QUESTION (an answer drawn from the original finding and the code). Post accepted ones with `gh api repos/{owner}/{repo}/pulls/{number}/comments/<comment_id>/replies -f body=...` so they land in the existing thread, never as new inline comments. Skip this question entirely if no prior finding has an author response.
 - If `--no-post` governed the original run, it governs the follow-up too: write the file and stop.
 

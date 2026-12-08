@@ -63,3 +63,5 @@ dist_*
 
 # i18next-scanner output
 .i18next-scanner/
+# Python bytecode cache (bin/lib helpers)
+__pycache__/
