@@ -122,6 +122,10 @@ filter @type = "REPORT" and ispresent(@initDuration)
 - Cold-start sampling for budget tests: retry bursts must exceed the initial burst (retries otherwise land on already-warmed environments); expect ~3–6 cold starts per 6-invocation burst, fewer as init gets faster (one fix required raising the burst 12→24 to still capture 3 samples)
 - Compare zip size across deploys (`aws lambda get-function` CodeSize) — bundle wins show up as 1.5MB → 100-200KB zips
 
+**Fleet definition — query beyond the main function:**
+
+The main function's log group is not the whole fleet. Sherpa PR-preview functions (`<function-name>-<PR#>`, each with its own `/aws/lambda/<function-name>-<PR#>` log group) run the same code under different deploy conditions and are where conditional-failure findings often manifest first — Sherpa publishes the first version of a new preview function with different settings than later deploys (e.g., `SnapStart ApplyOn: None` on Java siblings), so environment assumptions that hold on the main function can be false there. When checking a failure signature (a specific error message or exception name), run the query across preview-function log groups too — `aws logs describe-log-groups --log-group-name-prefix /aws/lambda/<function-name>` enumerates them. A signature absent from the main function but present at volume in previews is still a real, live finding.
+
 Handling missing data: never fail the review because runtime data is unavailable — note it and proceed with static analysis.
 
 ### Step 9: Generate Report
@@ -170,5 +174,7 @@ When dispatched with explicit output format instructions (e.g., from a pipeline 
 - Every recommended win must come with its guardrail — a fix without a contract test or lint ban silently regresses
 - Correctness-under-load counts as performance: token replay 401s and throttling mis-reporting only appear in load tests and are in scope
 - Runtime data grounds the analysis — when metrics contradict static estimates, trust the metrics and investigate why
+- **Severity is a property of the fleet, not the code.** A "no fallback / unhandled path if X fails" finding may not be ranked below High until a CloudWatch Logs query for X's failure signature (error message, exception name) has run across ALL function variants — the main function AND Sherpa PR-preview lambdas — in at least DEV and PROD. If runtime access is unavailable, keep the static rank and state explicitly in the report that the fleet check was skipped. Conditional failure branches read as theoretical exactly when the failure model is incomplete (reference: PARTS-1686 — an accurate "no env-var credentials fallback" finding in a Java sibling was filed as cleanup while actively causing 14k+ failures and deterministic CI breakage on PR-preview functions).
+- When a finding could explain known symptoms (CI flakes, intermittent 500s, first-run-fails-rerun-passes patterns), say so in the report so the dispatcher can cross-check open Jira bugs before triage.
 - This is review-only — report findings, do not make changes
 - Never expose AWS account IDs, ARNs, or sensitive log content beyond what findings require

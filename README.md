@@ -432,12 +432,13 @@ Commands are slash commands invoked as `/command-name` (or `/command-name <argum
 | `/getLatestClaudeReleaseNotes [version]` | Fetch the latest Claude Code release notes from GitHub |
 | `/bug-bash <TICKET-KEY> [TICKET-KEY ...]` | Kick off a bug-bash verification run on a list of Jira tickets (or a single umbrella key) using the bug-bash-runner agent |
 | `/ready-for-launch <TICKET-KEY> [TICKET-KEY ...]` | Move a set of Jira tickets to all envs (QA→STAGE→PROD→DEMO) via Harness — analyze with release-readiness-reviewer, confirm, promote/deploy + Terraform with human gates, then comment + close + announce in #parts_qa |
+| `/trueup-all [context ...] [--no-verify]` | True-up every Fullbay bounded context under `~/code/fb/<context>/architecture/` (or only the named ones) via the `trueup-all` Workflow: one agent per context follows that directory's CLAUDE.md procedure, an independent verifier re-runs its completeness checks, one repair round fixes what it finds, and anything still open is carried forward to the next run. Writes `fb/trueup-reports/<date>.md` |
 
 ---
 
 ## Workflow Scripts & Knowledge
 
-Two directories support `/review1` and are intended to grow.
+Two directories support `/review1` and `/trueup-all` and are intended to grow.
 
 ### `workflows/`
 
@@ -446,6 +447,7 @@ Plain JavaScript scripts executed by Claude Code's built-in **Workflow** tool. T
 | Script | Purpose |
 |--------|---------|
 | `review1-fanout.js` | Six specialist reviewers in parallel with schema-validated findings, dedup by `file:line` with source merging, then one skeptic agent per CRITICAL/HIGH finding (cap 10) returning `CONFIRMED`, `REFUTED`, or `DOWNGRADE`. Returns `{ actionable, informational, refuted, reviewersSkipped, verify }`. |
+| `trueup-all.js` | One agent per bounded context runs the true-up procedure from `~/code/fb/<context>/architecture/CLAUDE.md` (pull reference clones, check GitHub drift, document new contracts in `ARCHITECTURE.md`), then an independent verifier re-runs that CLAUDE.md's completeness checks; a failed verification gets one repair agent and one re-verify, and anything still open is carried forward to the next run rather than failed (the command runs daily). Returns `{ date, fbRoot, summary, results }`. Invoked by `/trueup-all`. |
 
 `review1-fanout.js` args (passed by `/review1` as a JSON object):
 
@@ -455,13 +457,25 @@ Plain JavaScript scripts executed by Claude Code's built-in **Workflow** tool. T
 | `files` | yes | Changed-file paths relative to `repoRoot`; the reviewers' entire scope |
 | `intent` | yes | PR title + body, treated as the user's requirements |
 | `diffPath` | no | Absolute path to a file holding `gh pr diff` output; reviewers read it first. A path, not the text — large content must never travel through tool-call args, or the orchestrating model substitutes a placeholder |
-| `skepticModel` | no | Model for Verify-phase skeptics. Omit to inherit the session model, so different models can be compared across runs |
+| `skepticModel` | no | Model for Verify-phase skeptics and Recheck agents. Defaults to Opus regardless of the session model; pass only to experiment deliberately |
 | `skepticEffort` | no | Reasoning effort for skeptics (`low` … `max`). Omit to inherit |
 | `scopeNote` | no | Replaces the default scope-bounds paragraph |
 | `priorFindings` | no | Follow-up mode. Findings from an earlier run on the same PR as `[{ id, severity, file, line, description }]`. Adds a **Recheck** phase (one agent per prior finding, cap 10) returning RESOLVED or OPEN with current-code evidence; `files` should be only the files changed since that run. Result gains a `recheck` array and new findings on a prior file:line carry `matchesPrior` |
 
+`trueup-all.js` args (passed by `/trueup-all` as a JSON object):
+
+| Arg | Required | Meaning |
+|-----|----------|---------|
+| `fbRoot` | yes | Absolute path of the `fb` directory |
+| `date` | yes | Today as `YYYY-MM-DD`; workflow scripts cannot read the clock |
+| `contexts` | yes | `[{ name, dir }]` — folder name under `fb/` and absolute `architecture/` path. The command discovers these from `fb/*/architecture/CLAUDE.md` and applies any names given as arguments |
+| `verify` | no | `false` skips the Verify and Repair phases (`/trueup-all --no-verify`) |
+| `model` | no | Model for every subagent. Defaults to `sonnet` and is pinned, so the session model does not leak in |
+| `models` | no | Per-phase override of `model`: `{ trueup?, verify?, repair? }`. `/trueup-all --opus-trueup` passes `{ trueup: "opus" }` |
+| `carryForward` | no | `{ "<context>": ["<item>", …] }` — open items from the previous report's `## Open items` section; the true-up agent checks them first and resolves or re-reports each |
+
 Design notes, decided when porting from srhoton/dotfiles PR #53:
-- Reviewers take their model from agent frontmatter (Opus, Sonnet for ADR). Skeptics inherit the session unless overridden.
+- Reviewers take their model from agent frontmatter (Opus, Sonnet for ADR). Skeptics and Recheck agents are pinned to Opus in the script, since they make the judgment call; `skepticModel` overrides that only on purpose. (Originally they inherited the session model; changed 2026-10-27 to match srhoton/dotfiles.)
 - One skeptic per finding, not a majority vote. Its job is to stop one over-reporting reviewer from driving bad fixes; the human selection step in `/review1` is the second vote.
 - A `DOWNGRADE` verdict moves a real-but-minor finding to informational rather than discarding it. Refuted findings are always displayed for spot-checking, never posted.
 - No per-agent verdict: judgment is per-finding. The review action defaults to "Comment" regardless of findings, so the developer can fix or refute; a verified CRITICAL prints a nudge toward "Request changes" but does not change the default.
@@ -665,7 +679,7 @@ User: "Now analyze gaps against the design"
 ```
 /review1 42
   -> Checks out PR, fetches diff, records repo root
-  -> Invokes Workflow: ~/.claude/workflows/review1-fanout.js
+  -> Invokes Workflow by name: review1-fanout  (resolved from ~/.claude/workflows/)
        Review phase (parallel, schema-validated findings):
          functional-reviewer, code-quality-reviewer, performance-reviewer,
          security-reviewer, adr-compliance-reviewer, data-side-effects-reviewer
@@ -685,6 +699,27 @@ Own-PR pattern: `/review1 42 --out ~/reviews/ --no-post` writes `~/reviews/revie
 Follow-up pattern: after the author pushes, `/review1 --update` (or its alias `/codeReviewUpdate <sha>` in the same session) runs review1's Follow-up section — it diffs from the reviewed SHA, re-invokes the workflow on only the changed files with the prior actionable findings as `priorFindings`, shows each as RESOLVED, OPEN, or WITHDRAWN with evidence, numbers new findings by continuing the original sequence, refreshes the `--out` report, and offers to post only the new findings. It also reads the author's replies on each posted comment thread since the review and hands them to the Recheck agent as untrusted claims: a "fixed" claim the code does not bear out stays OPEN with counter-evidence, a rebuttal the code confirms closes the finding as WITHDRAWN, and threaded replies (acknowledgement, counter-evidence, or an answer to a question) are offered for posting into the existing thread. Posted comment bodies carry the finding ID so replies map back reliably. `--update` re-injects the full command instructions, so it stays reliable after a long session's context has been summarized; with a report path it also works in a fresh session.
 
 Dry-run baseline on an 8-file PR: 16 agents, 7–13 minutes, 0.6–0.9M subagent tokens.
+
+---
+
+### Daily Architecture True-Up (Workflow)
+
+```
+/trueup-all                          (or /trueup-all financials parts)
+  -> Discovers ~/code/fb/*/architecture/CLAUDE.md; reads the last report's "Open items"
+  -> Invokes Workflow: ~/.claude/workflows/trueup-all.js  (args: fbRoot, date, contexts, carryForward)
+       True-up phase (one agent per context, parallel): follows that CLAUDE.md's procedure —
+         pull reference clones, check GitHub drift, document new contracts in ARCHITECTURE.md,
+         refresh the CLAUDE.md factual baselines, resolve carried-forward items first
+       Verify phase (one independent agent per context): re-runs the CLAUDE.md completeness
+         checks + header date, repo count, clean clones, open PRs
+       Repair phase (only on a failed verify): one repair agent, one re-verify;
+         anything still open is carried forward, not failed
+  -> Table per context (status, repos updated, new/archived/deleted, changes documented, verification)
+  -> Writes fb/trueup-reports/<date>.md with "## Open items" (- <context>: <item>) that the next run reads
+```
+
+Baseline from the first runs (2026-10-05): one context with a week of catch-up took ~25 minutes and 4 agents; the full set runs seven contexts in parallel and is bounded by the largest (ident-int, 85 repos). A careful verifier usually finds one small thing, so "carried forward (1)" is a normal daily result; FAILED means a true-up was blocked or its agent died. Items that need a human decision are re-reported daily until the line is removed from the latest report.
 
 ---
 
@@ -851,6 +886,14 @@ allowed-tools: Bash(git:*), Read, Glob
 **Solution**: Ensure the `.md` file is in the `commands/` directory (project-level or user-level) and has a valid `description` in the frontmatter.
 
 ## Version History
+
+- **v7.2 (2026-10)**: True-up open items and document hygiene
+  - Open items carry stable ids (`<context>-<n>`); agents re-report carried items under the same id or list them as `resolved`. A person closes an item by adding its id to `fb/trueup-reports/closed.txt`. Each report adds `## Resolved this run` and a `## Human actions` digest grouped by Security, Operational, Decisions, Owner needed, Small fixes.
+  - Document hygiene: ARCHITECTURE.md holds current state only. The `Last Updated` header is the date only (max 300 chars), table rows max 2,000 chars, no dated run-log entries. The verifier checks both limits. Rules are in the workflow and in every context CLAUDE.md.
+
+- **v7.1 (2026-10)**: Daily bounded-context true-up as a Workflow
+  - Added `/trueup-all` command and `workflows/trueup-all.js` — one true-up agent per `~/code/fb/<context>/architecture/` (follows that directory's CLAUDE.md), an independent verifier per context, one repair round, and carry-forward of open items between daily runs via `fb/trueup-reports/<date>.md`.
+  - Companion layout change outside this repo: every bounded context now lives at `~/code/fb/<context>/{architecture,worktrees,pr-review}`, and the architecture doc was renamed `REPO_SUMMARY.md` → `ARCHITECTURE.md`. The zsh helpers in `.zshrc_fb` (`cdp*`, `cdr*`, `cdpn*`, `cfb`, `pps`…) point at the new paths.
 
 - **v7.0 (2026-09)**: Workflow-orchestrated PR review, ported from [srhoton/dotfiles PR #53](https://github.com/srhoton/dotfiles/pull/53)
   - Added `/review1` command — six reviewers via the Workflow tool with schema-validated findings, `file:line` dedup, and an adversarial Verify phase (one skeptic per CRITICAL/HIGH finding returning CONFIRMED / REFUTED / DOWNGRADE). `--out <path>` writes the full review to markdown with YAML frontmatter; `--no-post` stops there for own-PR review files. Workflow-only; points at `/review` when the tool is unavailable. `/review` is unchanged as the comparison baseline.

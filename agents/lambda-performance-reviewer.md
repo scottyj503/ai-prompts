@@ -119,6 +119,10 @@ What to look for:
 - Cold start vs warm invocation trace comparison
 - Faults and errors with root cause segments
 
+**Fleet definition — query beyond the main function:**
+
+The main function's log group is not the whole fleet. Sherpa PR-preview functions (`<function-name>-<PR#>`, each with its own `/aws/lambda/<function-name>-<PR#>` log group) run the same code under different conditions (notably SnapStart off on their first version) and are where conditional-failure findings often manifest first. When checking a failure signature (e.g., `Unable to load credentials`, a specific exception class), run the query across preview-function log groups too — `aws logs describe-log-groups --log-group-name-prefix /aws/lambda/<function-name>` enumerates them. A signature absent from the main function but present at volume in previews is still a real, live finding.
+
 **Handling missing data gracefully:**
 - If SSO profile auth fails → log warning, skip runtime section, proceed with static review only
 - If CloudWatch returns no data → function may not be deployed yet or is new; note in report
@@ -179,6 +183,11 @@ If runtime data is available from Step 4, compare `MaxMemoryUsed` to configured 
 - Check for RDS/JDBC — flag missing connection pooling or pooling configured for long-lived servers (HikariCP max-pool-size too high for Lambda)
 - Verify HTTP clients are reused, not created per-invocation — a per-call `OkHttpClient`/`HttpClient` builder in a request path is a Critical finding: fresh DNS + TCP + TLS per call, and OkHttp's 10s default timeout turns network blips into 10s request stalls. Require explicit connect/read timeouts on every client.
 - Flag SDK clients with custom HTTP configurations that disable connection reuse
+
+**Credentials chain audit (applies to every Lambda variant, SnapStart or not):**
+- Any custom `AwsCredentialsProviderChain` MUST end with a link that works in plain Lambda: `EnvironmentVariableCredentialsProvider` (or use `DefaultCredentialsProvider`, which includes it). Lambda always injects `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`; the container-credentials endpoint exists **only** when SnapStart is active, and profile files don't exist in a Lambda filesystem. A chain of `[ContainerCredentialsProvider, ProfileCredentialsProvider]` alone hard-fails credential resolution for the entire life of any non-SnapStart version — minimum **High**, and check logs before ranking lower (reference: PARTS-1686 / idp-commonutil-lib#81 — 14k+ resolution failures on PR-preview functions, deterministic 500s on every S2S endpoint, surfaced as first-CI-run integration-test failures).
+- Evaluate **every SnapStart-dependent assumption for the SnapStart-off case**. Fullbay-specific: Sherpa publishes the FIRST version of a new PR-preview Lambda with `SnapStart ApplyOn: None` — the SnapStart setting only lands on later deploys, so `sherpa.yml: snap_start_enabled: true` does NOT guarantee the running version has SnapStart. Restore hooks never fire and the container-credentials endpoint does not exist on those versions.
+- On chains that mix restore-sensitive links (container) with static links (env vars), verify `reuseLastProviderEnabled(false)` — a chain that latches onto the env-var link once can keep serving snapshot-era credentials after a restore.
 
 **Post-restore connection lifecycle (SnapStart services):**
 - TCP/TLS connections do NOT survive a snapshot. Every pooled client (OpenSearch, HTTP, JDBC) needs an `afterRestore` hook that rebuilds or re-primes connections, and warm-up work should run in *both* `beforeCheckpoint` (so classes/JIT are in the snapshot) and `afterRestore` (so connections are live).
@@ -342,6 +351,8 @@ _Omit this section if runtime data was not available._
 - Don't recommend provisioned concurrency as a fix for code problems — optimize the code first
 - This is review-only — report findings, do not make changes or offer to implement fixes
 - Runtime data grounds your analysis — when metrics contradict code-review estimates, trust the metrics and investigate why
+- **Severity is a property of the fleet, not the code.** A "no fallback / unhandled path if X fails" finding may not be ranked below High until a CloudWatch Logs query for X's failure signature (exception class, message text) has run across ALL function variants — the main function AND Sherpa PR-preview lambdas — in at least DEV and PROD. If runtime access is unavailable, keep the static rank and state explicitly in the report that the fleet check was skipped. Conditional failure branches read as theoretical exactly when the failure model is incomplete (reference: PARTS-1686 — an accurate "no env-var credentials fallback" finding was filed as cleanup while actively causing 14k+ failures and deterministic CI breakage on PR-preview functions).
+- When a finding could explain known symptoms (CI flakes, intermittent 500s, first-run-fails-rerun-passes patterns), say so in the report so the dispatcher can cross-check open Jira bugs before triage.
 - Always present both the runtime observation and the code-level explanation together
 - If runtime data shows the function is performing well despite code concerns, note it as "low priority — no runtime impact observed"
 - Never expose AWS account IDs, ARNs, or sensitive log content in the report beyond what's needed for findings
