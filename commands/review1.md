@@ -21,6 +21,31 @@ Follow these steps exactly:
 
 ---
 
+## Step 0: Pre-flight the report path (only when a report will be written)
+
+Run this when `--out` was given, and in `--update` mode when a report file will be rewritten. It runs **before** any `gh` call or reviewer, so a path the sandbox refuses costs seconds, not a finished review.
+
+1. Resolve the final file path: apply the `--out` rules above (an existing directory means `<path>/review-PR<number>.md`; a relative path resolves against the current working directory) and make it absolute.
+2. Create missing parent directories with `mkdir -p <parent>`.
+3. Probe the exact file with the `Write` tool:
+   - **File does not exist:** write a one-line placeholder: `<!-- review1 in progress: PR #<number>, started <date -u +%Y-%m-%dT%H:%MZ>; replaced when the review finishes -->`. Step 3.5 overwrites it.
+   - **File exists** (a re-run, or the `--update` report): `Read` it, then `Write` the same content back unchanged. This tests write access without losing the old report.
+4. **If the `mkdir` or the `Write` is denied, stop now.** Do not fetch the PR or run the workflow. Print:
+
+   ```
+   Pre-flight failed: cannot write the review report to <absolute path>.
+   Add <parent dir> to the allowed directories, then re-run:
+     - this session:  /add-dir <parent dir>
+     - permanently:   permissions.additionalDirectories in ~/.claude/settings.json
+   Or pass an --out path inside the working directory.
+   ```
+
+   Don't fall back to another location or to printing the report inline. The caller chose the path, and the fix is theirs to pick.
+
+If a run that wrote the placeholder ends before Step 3.5 (an error or a stop), say so, so the user knows the file holds only the placeholder.
+
+---
+
 ## Step 1: Fetch PR Context
 
 Run these commands to gather PR info:
@@ -33,8 +58,10 @@ REPO=$(gh repo view --json owner,name --jq '.owner.login + "/" + .name')
 gh pr view <number> --json title,body,headRefName,headRefOid,files
 
 # Save the full diff to a file — it is passed to the workflow BY PATH, never inline
-gh pr diff <number> > /tmp/review1-PR<number>.diff
+gh pr diff <number> > <scratch>/review1-PR<number>.diff
 ```
+
+`<scratch>` is the session scratchpad directory from your system prompt, as an absolute path. Never use `/tmp`: the sandbox blocks writes there. If the session has no scratchpad, use `<repo root>/.scratch/` and check it is gitignored first (add it to `.git/info/exclude` if not). Use the same literal path everywhere below where `<scratch>` appears.
 
 Save the PR title, body, head SHA, and list of changed files for use in later steps. Do not read the diff file into context; the reviewers read it themselves. Then checkout the PR and record the absolute repo root:
 
@@ -51,13 +78,13 @@ git rev-parse --show-toplevel
 
 Invoke the **Workflow** tool with the saved orchestration script. This slash command IS the user's explicit opt-in to run it.
 
-- `scriptPath`: `/Users/scottjones/.claude/workflows/review1-fanout.js`
+- `name`: `review1-fanout` — launch the saved workflow by name. Do not pass a `scriptPath`: the Workflow tool does not expand `~` and can reject absolute paths outside the current worktree, which is the normal case when reviewing from a repo checkout.
 - `args` (a JSON object, not a string):
   - `repoRoot`: the absolute repo root from Step 1
   - `files`: the changed-file list from Step 1 (paths relative to the repo root)
   - `intent`: the PR title and body, as "the user's stated requirements"
-  - `diffPath`: `/tmp/review1-PR<number>.diff` — the file written in Step 1. A path, not the diff text.
-  - `skepticModel` (optional): only if the user asked for a specific model for the Verify phase. Omit by default — skeptics inherit the session model so different models can be compared across runs.
+  - `diffPath`: `<scratch>/review1-PR<number>.diff` — the file written in Step 1, as the resolved absolute path. A path, not the diff text.
+  - `skepticModel` (optional): omit by default — skeptics and recheck agents are pinned to Opus inside the script. Pass it only when the user explicitly asks to try a different model for the Verify phase.
   - `skepticEffort` (optional): same rule, for reasoning effort.
 
 **Every arg must be a literal value you actually have.** Never pass a placeholder such as `"<diff>"` or `"see Step 1"` — the script interpolates args verbatim into agent prompts, so a placeholder becomes a confusing instruction to six reviewers and the run is wasted. If a value is missing, go back and get it before invoking the workflow.
@@ -301,6 +328,8 @@ Run this section when invoked with `--update`, or when `/codeReviewUpdate` fires
 
 **Where prior findings come from, in order of preference:** (1) the report file, if `--update <report-path>` names one or `--out` was used earlier in this session — read it, and take `head_sha`, the finding sections, and the Posting Record from there; (2) otherwise the earlier run's displayed findings and remembered head SHA in this conversation. If neither exists, say "No prior /review1 run found for PR #<number> in this session and no report path given" and stop — do not fall back to a fresh full review without being asked.
 
+**If a report file will be rewritten** (from `--update <report-path>` or an earlier `--out`), run **Step 0** on that path before F1. The file exists, so the probe is the read-and-write-back form.
+
 ### F1. Compute the delta
 
 ```bash
@@ -308,7 +337,7 @@ git fetch origin
 gh pr checkout <number>
 git rev-parse HEAD                                        # new head SHA
 git diff --name-only <reviewed_sha> HEAD                  # files changed since the review
-git diff <reviewed_sha> HEAD > /tmp/review1-PR<number>-followup.diff
+git diff <reviewed_sha> HEAD > <scratch>/review1-PR<number>-followup.diff   # <scratch> as in Step 1
 ```
 
 `<reviewed_sha>` is the head SHA recorded when the review ran (or the report's `head_sha`; after a previous follow-up, the last entry in `followups`). If a `<sha>` was given via `/codeReviewUpdate` and it is not the current head, say so and use HEAD. If no files changed, say "No changes since the review at <reviewed_sha>." and stop.
@@ -339,11 +368,11 @@ Every **actionable** finding from the original run (A1…), plus any information
 
 ### F3. Invoke the workflow in follow-up mode
 
-Same `scriptPath`; `args`:
+Same workflow `name` (`review1-fanout`); `args`:
 - `repoRoot`: as before
 - `files`: **only** the changed files from F1
 - `intent`: the original PR title and body, followed by: `Follow-up review after commit <new sha>. The prior findings listed below were reported to the author; check whether the changes address them and whether they introduced anything new.` — then the prior findings as a short list.
-- `diffPath`: `/tmp/review1-PR<number>-followup.diff`
+- `diffPath`: `<scratch>/review1-PR<number>-followup.diff` (resolved absolute path)
 - `priorFindings`: the F2 list
 - `skepticModel` / `skepticEffort`: same as the original run, if any were given
 

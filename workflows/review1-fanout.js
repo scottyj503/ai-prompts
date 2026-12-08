@@ -16,7 +16,8 @@ export const meta = {
 //   intent: string,          PR title + body ("the user's stated requirements")
 //   diffPath?: string,       absolute path to a file holding `gh pr diff` output; reviewers are told to read it.
 //                            (A path, not the diff text — large text must never travel through tool-call args.)
-//   skepticModel?: string,   model override for Verify-phase skeptics; omit to inherit the session model
+//   skepticModel?: string,   model for Verify-phase skeptics and Recheck agents; defaults to SKEPTIC_MODEL (opus).
+//                            Pass only to experiment with a different model on purpose.
 //   skepticEffort?: string,  effort override for skeptics ('low'|'medium'|'high'|'xhigh'|'max'); omit to inherit
 //   scopeNote?: string,      replaces the default scope-bounds paragraph
 //   priorFindings?: [{ id, severity, file, line, description,
@@ -94,10 +95,11 @@ const VERDICT_SCHEMA = {
   },
 }
 
-// Skeptic and Recheck agents share the same model/effort overrides (both inherit the session by default).
+// Skeptics and Recheck agents are the judgment step, so they are pinned to Opus whatever the session model is.
+// skepticModel overrides it only when a run deliberately experiments with another model.
+const SKEPTIC_MODEL = 'opus'
 function skepticOptsFor() {
-  const o = {}
-  if (skepticModel) o.model = skepticModel
+  const o = { model: skepticModel || SKEPTIC_MODEL }
   if (skepticEffort) o.effort = skepticEffort
   return o
 }
@@ -276,7 +278,7 @@ const unverified = candidateActionable.slice(VERIFY_CAP)
 if (unverified.length) log(`verify cap: ${unverified.length} CRITICAL/HIGH finding(s) beyond ${VERIFY_CAP} pass through UNVERIFIED`)
 
 const skepticOpts = skepticOptsFor()
-const skepticDesc = `model=${skepticModel || 'session'} effort=${skepticEffort || 'session'}`
+const skepticDesc = `model=${skepticModel || SKEPTIC_MODEL}${skepticModel ? ' (override)' : ''} effort=${skepticEffort || 'session'}`
 
 const actionable = []
 const refuted = []
