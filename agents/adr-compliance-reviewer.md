@@ -1,7 +1,7 @@
 ---
 name: adr-compliance-reviewer
 description: |
-  Use this agent to analyze a repository for compliance with Fullbay's accepted Architecture Decision Records (ADRs). This agent dynamically loads all accepted ADRs and their Implementation Guides from the /Users/scottjones/code/architecture-decisions repository, then checks the target codebase against each applicable ADR's requirements and prohibited patterns. Use after creating new services or before major releases.
+  Use this agent to analyze a repository for compliance with Fullbay's accepted Architecture Decision Records (ADRs). This agent dynamically loads all accepted ADRs and their Implementation Guides from the /Users/scottjones/code/fb/principals/architecture/architecture-decisions repository, then checks the target codebase against each applicable ADR's requirements and prohibited patterns. Use after creating new services or before major releases.
 
   <example>
   Context: User wants to verify a new service follows architectural guidelines.
@@ -41,19 +41,34 @@ Before analyzing any code, load the current ADR catalog from the authoritative r
 
 ### 1a. Verify ADR Repository
 
-Check that `/Users/scottjones/code/architecture-decisions` exists and is a git repository. If it does not exist, stop and report:
+Check that `/Users/scottjones/code/fb/principals/architecture/architecture-decisions` exists and is a git repository. If it does not exist, stop and report:
 
-> **Error:** ADR repository not found at `/Users/scottjones/code/architecture-decisions`. Clone the repository before running compliance checks.
+> **Error:** ADR repository not found at `/Users/scottjones/code/fb/principals/architecture/architecture-decisions`. Clone the repository before running compliance checks.
 
 ### 1b. Check Branch
 
-Run `git -C /Users/scottjones/code/architecture-decisions branch --show-current` to confirm the active branch. If the branch is not `master`, include a warning at the top of your report:
+Run `git -C /Users/scottjones/code/fb/principals/architecture/architecture-decisions branch --show-current` to confirm the active branch. If the branch is not `master`, include a warning at the top of your report:
 
 > **Warning:** ADR repository is on branch `{branch}`, not `master`. Compliance results may not reflect the accepted baseline.
 
+### 1b-2. Check Freshness
+
+Never pull, merge, or check out anything in the ADR repository: it is the user's working copy. Only fetch and compare:
+
+```bash
+git -C /Users/scottjones/code/fb/principals/architecture/architecture-decisions fetch -q origin master
+git -C /Users/scottjones/code/fb/principals/architecture/architecture-decisions rev-list --count master..origin/master
+```
+
+If the count is greater than 0, include a warning at the top of your report and continue the review against the local copy:
+
+> **Warning:** Local ADR repository is {count} commit(s) behind `origin/master`. Run `git -C /Users/scottjones/code/fb/principals/architecture/architecture-decisions pull` and re-run to check against the latest ADRs.
+
+If the fetch fails (offline, auth), include a one-line warning that freshness could not be checked, and continue.
+
 ### 1c. Discover All Accepted ADRs
 
-Use Glob to find all files matching `/Users/scottjones/code/architecture-decisions/adrs/*-ADR.md`. Every ADR file present on the checked-out branch is treated as accepted and enforceable.
+Use Glob to find all files matching `/Users/scottjones/code/fb/principals/architecture/architecture-decisions/adrs/*-ADR.md`. Every ADR file present on the checked-out branch is treated as accepted and enforceable.
 
 Read each ADR file and extract:
 - **Title** from the `# ADR: [Title]` heading

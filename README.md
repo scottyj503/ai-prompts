@@ -446,7 +446,7 @@ Plain JavaScript scripts executed by Claude Code's built-in **Workflow** tool. T
 
 | Script | Purpose |
 |--------|---------|
-| `review1-fanout.js` | Six specialist reviewers in parallel with schema-validated findings, dedup by `file:line` with source merging, then one skeptic agent per CRITICAL/HIGH finding (cap 10) and per MEDIUM finding (separate cap 10) returning `CONFIRMED`, `REFUTED`, or `DOWNGRADE`. Returns `{ actionable, informational, refuted, reviewersSkipped, verify, recheck, files }`; `files` is the reviewed list, which `bin/risk-score --fanout` compares with the diff. |
+| `review1-fanout.js` | Six specialist reviewers in parallel with schema-validated findings, dedup by `file:line` with source merging, then one skeptic agent per CRITICAL/HIGH finding (cap 10) and per MEDIUM finding (separate cap 10) returning `CONFIRMED`, `REFUTED`, or `DOWNGRADE`. Returns `{ actionable, informational, refuted, reviewersSkipped, reviewerWarnings, verify, recheck, files }`; `files` is the reviewed list, which `bin/risk-score --fanout` compares with the diff. |
 | `trueup-all.js` | One agent per bounded context runs the true-up procedure from `~/code/fb/<context>/architecture/CLAUDE.md` (pull reference clones, check GitHub drift, document new contracts in `ARCHITECTURE.md`), then an independent verifier re-runs that CLAUDE.md's completeness checks; a failed verification gets one repair agent and one re-verify, and anything still open is carried forward to the next run rather than failed (the command runs daily). Returns `{ date, fbRoot, summary, results }`. Invoked by `/trueup-all`. |
 
 `review1-fanout.js` args (passed by `/review1` as a JSON object):
@@ -906,6 +906,7 @@ allowed-tools: Bash(git:*), Read, Glob
 
 - **v7.3 (2026-12)**: `/review1` verifies MEDIUM findings
   - The Verify phase now sends each MEDIUM finding to a skeptic too, under its own cap of 10 so MEDIUMs never take a slot from a CRITICAL/HIGH. A skeptic can confirm a MEDIUM, refute it (moves to Refuted) or downgrade it to LOW. LOW findings are still not verified. MEDIUMs are still pre-selected for posting; unverified ones are marked.
+  - The ADR reviewer fetches the ADR repo and warns when the local `master` is behind `origin/master`; it never pulls. Reviewers can return `warnings` (caveats about the review, not findings), which the workflow passes through as `reviewerWarnings` and `/review1` prints above the findings and in the report.
 
 - **v7.2 (2026-10)**: True-up open items and document hygiene
   - Open items carry stable ids (`<context>-<n>`); agents re-report carried items under the same id or list them as `resolved`. A person closes an item by adding its id to `fb/trueup-reports/closed.txt`. Each report adds `## Resolved this run` and a `## Human actions` digest grouped by Security, Operational, Decisions, Owner needed, Small fixes.

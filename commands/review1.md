@@ -106,12 +106,13 @@ Invoke the **Workflow** tool with the saved orchestration script. This slash com
 
 The workflow runs six specialist reviewers in parallel — functional, code-quality, performance, security, adr-compliance, data-side-effects — each returning schema-validated findings, dedupes them by file:line, checks the diff against the defect-class checklist at `~/.claude/knowledge/defect-classes.md`, then sends each CRITICAL/HIGH finding (up to 10) and each MEDIUM finding (up to 10 more, a separate cap) to one skeptic agent that returns CONFIRMED, REFUTED, or DOWNGRADE. LOW findings are not verified.
 
-It returns `{ actionable, informational, refuted, reviewersSkipped, verify, recheck }`:
+It returns `{ actionable, informational, refuted, reviewersSkipped, reviewerWarnings, verify, recheck }`:
 
 - `actionable` — CRITICAL/HIGH findings that survived verification. Each carries `verified: true` with a `verification` reason, or `verified: false` meaning the skeptic errored or the finding was beyond the verify cap. Treat unverified ones with extra suspicion, but do not drop them.
 - `informational` — MEDIUM/LOW findings, MEDIUM first. Each MEDIUM carries `verified: true` with a `verification` reason, or `verified: false` (skeptic errored or beyond the MEDIUM cap). Entries with `downgradedFrom` were judged real but minor by a skeptic: CRITICAL/HIGH → MEDIUM, or MEDIUM → LOW; `downgradeReason` says why. LOW entries without `downgradedFrom` were never verified.
 - `refuted` — findings disproved with cited evidence. Never propose them as PR comments. Always show them so the user can spot-check the refutation.
 - `reviewersSkipped` — reviewers that returned nothing (skipped or errored). If non-empty, say so in the report.
+- `reviewerWarnings` — `[{ source, warning }]` caveats about the review itself, such as the ADR reviewer reporting that the local ADR repo is behind `origin/master` or off `master`. Not findings: never post them as comments.
 - `verify` — the CRITICAL/HIGH cap and `mediumCap`, how many findings passed through unverified beyond each (`unverifiedBeyondCap`, `mediumUnverifiedBeyondCap`), and which skeptic model/effort ran.
 - `recheck` — empty on a first run. In follow-up mode (see **Follow-up** below), one entry per prior finding with `status: RESOLVED | OPEN | WITHDRAWN`, an `authorResponse` of `NONE | FIX_CLAIMED | REBUTTAL | DEFERRED | QUESTION`, a `reason` citing current code, and `checked: false` when the agent errored or the finding was beyond the recheck cap. WITHDRAWN means the author rebutted the finding and the code confirms they were right.
 
@@ -153,6 +154,7 @@ Print the final risk block above the tables, headed `## Risk: <score>/5`. If the
 Rules:
 - The **Refuted** section is mandatory. If nothing was refuted, print the header followed by `none`.
 - If `reviewersSkipped` is non-empty, print `Reviewers that returned nothing: <list>` above the tables.
+- Print each `reviewerWarnings` entry above the tables as `Warning (<source>): <warning>`.
 - Print one line with the verify summary: both caps, both unverified-beyond-cap counts, and skeptic model/effort.
 - Print the verification reason for each verified actionable or MEDIUM finding beneath its row.
 
@@ -177,6 +179,7 @@ reviewed_at: <timestamp>
 command: /review1
 reviewers: [functional, quality, performance, security, adr, data-side-effects]
 reviewers_skipped: [<from reviewersSkipped, or empty>]
+reviewer_warnings: [<"<source>: <warning>" for each reviewerWarnings entry, or empty>]
 verify: { cap: <n>, unverified_beyond_cap: <n>, medium_cap: <n>, medium_unverified_beyond_cap: <n>, skeptic: "<verify.skeptic>" }
 counts: { actionable: <n>, informational: <n>, downgraded: <n>, refuted: <n> }
 risk: { pre: <n>, final: <n> }
@@ -200,6 +203,7 @@ Files reviewed (<n>):
 | Refuted by verification | <n> |
 
 <If reviewers_skipped is non-empty: one line naming them.>
+<Each reviewer warning on its own line: `**Warning (<source>):** <warning>`.>
 
 ## Risk
 

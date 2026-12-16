@@ -36,7 +36,7 @@ if (!repoRoot || !Array.isArray(files) || !intent) {
 
 const KNOWLEDGE = '~/.claude/knowledge/defect-classes.md'
 const CONVENTIONS = '~/.claude/knowledge/conventions.md'
-const ADR_ROOT = '/Users/scottjones/code/architecture-decisions'
+const ADR_ROOT = '/Users/scottjones/code/fb/principals/architecture/architecture-decisions'
 
 const scopeNote = args.scopeNote ||
   'SCOPE BOUNDS: (1) the repo root and the changed-file list above are your ENTIRE scope; ' +
@@ -78,6 +78,11 @@ const FINDINGS_SCHEMA = {
           description: { type: 'string', description: "what's wrong and how to fix it" },
         },
       },
+    },
+    warnings: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'caveats about the review itself (e.g. stale reference data), not code findings; omit if none',
     },
   },
 }
@@ -162,7 +167,8 @@ const REVIEWERS = [
     prompt: header + STATIC_ONLY +
       "Analyze ONLY the changed files listed above for compliance with Fullbay's accepted ADRs. " +
       `Load ADRs dynamically from ${ADR_ROOT} (this KB read is in scope). ` +
-      'In each description, name which ADR is violated and how to fix it.',
+      'In each description, name which ADR is violated and how to fix it. ' +
+      'Put the ADR-repository branch and freshness warnings from your setup steps in `warnings`, never as findings.',
   },
   {
     key: 'data-side-effects',
@@ -244,15 +250,20 @@ phase('Review')
 // Barrier is intentional: dedup below needs the full finding set from all six reviewers.
 const reviews = await parallel(REVIEWERS.map(r => () =>
   agent(r.prompt, { label: `review:${r.key}`, phase: 'Review', agentType: r.agentType, schema: FINDINGS_SCHEMA })
-    .then(res => res && res.findings.map(f => ({ ...f, source: r.key })))
+    .then(res => res && {
+      findings: res.findings.map(f => ({ ...f, source: r.key })),
+      warnings: (res.warnings || []).map(w => ({ source: r.key, warning: w })),
+    })
 ))
 const reviewersSkipped = REVIEWERS.filter((r, i) => !reviews[i]).map(r => r.key)
+const reviewerWarnings = reviews.filter(Boolean).flatMap(r => r.warnings)
+for (const w of reviewerWarnings) log(`warning from ${w.source}: ${w.warning}`)
 if (reviewersSkipped.length) log(`reviewers returned nothing (skipped or errored): ${reviewersSkipped.join(', ')}`)
 
 // Dedup by file:line, merging sources; keep the highest severity and the longest description.
 const RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 }
 const byKey = new Map()
-for (const f of reviews.filter(Boolean).flat()) {
+for (const f of reviews.filter(Boolean).flatMap(r => r.findings)) {
   const k = `${f.file}:${f.line}`
   const prev = byKey.get(k)
   if (!prev) { byKey.set(k, { ...f, source: [f.source] }); continue }
@@ -364,6 +375,7 @@ return {
   informational,
   refuted,
   reviewersSkipped,
+  reviewerWarnings,
   verify: {
     cap: VERIFY_CAP,
     unverifiedBeyondCap: unverified.length,
