@@ -1,10 +1,10 @@
 export const meta = {
   name: 'review1-fanout',
-  description: 'Six specialist reviewers in parallel, dedup by file:line, then one skeptic per CRITICAL/HIGH finding (confirm / refute / downgrade)',
+  description: 'Six specialist reviewers in parallel, dedup by file:line, then one skeptic per CRITICAL/HIGH/MEDIUM finding (confirm / refute / downgrade)',
   phases: [
     { title: 'Recheck', detail: 'follow-up only: one agent per prior finding decides RESOLVED or OPEN' },
     { title: 'Review', detail: 'six specialist reviewers over the changed files' },
-    { title: 'Verify', detail: 'one skeptic per CRITICAL/HIGH finding: confirm, refute, or downgrade' },
+    { title: 'Verify', detail: 'one skeptic per CRITICAL/HIGH/MEDIUM finding: confirm, refute, or downgrade' },
   ],
 }
 
@@ -89,7 +89,7 @@ const VERDICT_SCHEMA = {
     verdict: {
       type: 'string',
       enum: ['CONFIRMED', 'REFUTED', 'DOWNGRADE'],
-      description: 'CONFIRMED = real, reachable, and at the reported severity; REFUTED = not real / unreachable / already guarded / misread; DOWNGRADE = real but not CRITICAL/HIGH',
+      description: 'CONFIRMED = real, reachable, and at the reported severity; REFUTED = not real / unreachable / already guarded / misread; DOWNGRADE = real but below the reported severity (CRITICAL/HIGH -> MEDIUM, MEDIUM -> LOW)',
     },
     reason: { type: 'string', description: 'file:line evidence from the code supporting the verdict' },
   },
@@ -264,18 +264,27 @@ const deduped = [...byKey.values()].map(f => ({ ...f, source: [...new Set(f.sour
 log(`${deduped.length} unique finding(s) from ${REVIEWERS.length - reviewersSkipped.length} reviewer(s)`)
 
 // Order: severity first, then findings more reviewers agreed on — this decides which
-// CRITICAL/HIGH findings get a skeptic when the count exceeds VERIFY_CAP.
+// findings get a skeptic when the count exceeds VERIFY_CAP / MEDIUM_VERIFY_CAP.
 const sourceCount = f => f.source.split('+').length
 const candidateActionable = deduped
   .filter(f => f.severity === 'CRITICAL' || f.severity === 'HIGH')
   .sort((a, b) => (RANK[a.severity] - RANK[b.severity]) || (sourceCount(b) - sourceCount(a)))
-const informational = deduped.filter(f => f.severity === 'MEDIUM' || f.severity === 'LOW')
+const candidateMedium = deduped
+  .filter(f => f.severity === 'MEDIUM')
+  .sort((a, b) => sourceCount(b) - sourceCount(a))
+// LOW is never verified: it is opt-in for posting, so the human is the only check it needs.
+const informational = deduped.filter(f => f.severity === 'LOW')
 
 // ---------------------------------------------------------------------------
+// MEDIUM has its own cap so a flood of MEDIUMs never takes a skeptic away from a CRITICAL/HIGH.
 const VERIFY_CAP = 10
+const MEDIUM_VERIFY_CAP = 10
 const toVerify = candidateActionable.slice(0, VERIFY_CAP)
 const unverified = candidateActionable.slice(VERIFY_CAP)
+const toVerifyMedium = candidateMedium.slice(0, MEDIUM_VERIFY_CAP)
+const unverifiedMedium = candidateMedium.slice(MEDIUM_VERIFY_CAP)
 if (unverified.length) log(`verify cap: ${unverified.length} CRITICAL/HIGH finding(s) beyond ${VERIFY_CAP} pass through UNVERIFIED`)
+if (unverifiedMedium.length) log(`verify cap: ${unverifiedMedium.length} MEDIUM finding(s) beyond ${MEDIUM_VERIFY_CAP} pass through UNVERIFIED`)
 
 const skepticOpts = skepticOptsFor()
 const skepticDesc = `model=${skepticModel || SKEPTIC_MODEL}${skepticModel ? ' (override)' : ''} effort=${skepticEffort || 'session'}`
@@ -283,46 +292,59 @@ const skepticDesc = `model=${skepticModel || SKEPTIC_MODEL}${skepticModel ? ' (o
 const actionable = []
 const refuted = []
 
-if (toVerify.length === 0) {
-  log('no CRITICAL/HIGH findings — skipping Verify phase')
+const downgradeTo = { CRITICAL: 'MEDIUM', HIGH: 'MEDIUM', MEDIUM: 'LOW' }
+const skepticPrompt = f =>
+  `Repo root: ${repoRoot}\n` +
+  `The change's stated intent (PR description):\n${intent}\n\n` +
+  `A code reviewer (${f.source}) reported this ${f.severity} finding:\n` +
+  `  ${f.file}:${f.line} — ${f.description}\n\n` +
+  'Your job is to try to REFUTE it. Read the actual code (and its callers/config as needed, within this repo ' +
+  `only) and decide whether this is a real, reachable ${f.severity}-level issue.\n` +
+  'Return exactly one verdict:\n' +
+  `- CONFIRMED: real, reachable, and genuinely ${f.severity} per the severity guide.\n` +
+  '- REFUTED: unreachable, already guarded elsewhere, based on a misread of the code, or not an issue at all.\n' +
+  (f.severity === 'MEDIUM'
+    ? '- DOWNGRADE: real, but only a LOW-level observation rather than something a human reviewer would ask the author to address.\n' +
+      'For a MEDIUM, "real" includes a fair question for the author or a genuine inconsistency with established ' +
+      'codebase patterns; refute it only if the code already answers the question or the pattern claim is wrong.\n'
+    : '- DOWNGRADE: real, but MEDIUM/LOW in impact rather than CRITICAL/HIGH.\n') +
+  'Reviewers over-report, so be skeptical — but if you cannot decide from the code, return CONFIRMED. ' +
+  'Cite file:line evidence either way.\n\n' +
+  SEVERITY_GUIDE
+
+const allToVerify = [...toVerify, ...toVerifyMedium]
+if (allToVerify.length === 0) {
+  log('no CRITICAL/HIGH/MEDIUM findings — skipping Verify phase')
 } else {
   phase('Verify')
-  log(`verifying ${toVerify.length} finding(s) with skeptics (${skepticDesc})`)
-  const verified = await parallel(toVerify.map(f => () =>
-    agent(
-      `Repo root: ${repoRoot}\n` +
-      `The change's stated intent (PR description):\n${intent}\n\n` +
-      `A code reviewer (${f.source}) reported this ${f.severity} finding:\n` +
-      `  ${f.file}:${f.line} — ${f.description}\n\n` +
-      'Your job is to try to REFUTE it. Read the actual code (and its callers/config as needed, within this repo ' +
-      `only) and decide whether this is a real, reachable ${f.severity}-level defect.\n` +
-      'Return exactly one verdict:\n' +
-      `- CONFIRMED: real, reachable, and genuinely ${f.severity} per the severity guide.\n` +
-      '- REFUTED: unreachable, already guarded elsewhere, based on a misread of the code, or not a defect at all.\n' +
-      '- DOWNGRADE: real, but MEDIUM/LOW in impact rather than CRITICAL/HIGH.\n' +
-      'Reviewers over-report, so be skeptical — but if you cannot decide from the code, return CONFIRMED. ' +
-      'Cite file:line evidence either way.\n\n' +
-      SEVERITY_GUIDE,
+  log(`verifying ${toVerify.length} CRITICAL/HIGH + ${toVerifyMedium.length} MEDIUM finding(s) with skeptics (${skepticDesc})`)
+  const verified = await parallel(allToVerify.map(f => () =>
+    agent(skepticPrompt(f),
       { label: `verify:${f.file}:${f.line}`, phase: 'Verify', schema: VERDICT_SCHEMA, ...skepticOpts }
     ).then(v => ({ finding: f, verdict: v }))
   ))
 
-  for (let i = 0; i < toVerify.length; i++) {
-    const f = toVerify[i]
+  for (let i = 0; i < allToVerify.length; i++) {
+    const f = allToVerify[i]
     const v = verified[i] && verified[i].verdict
+    // MEDIUM stays in informational whatever the skeptic says (unless refuted); CRITICAL/HIGH is actionable.
+    const keep = f.severity === 'MEDIUM' ? informational : actionable
     if (!v) {
       // skeptic skipped or errored — keep the finding, flagged unverified
-      actionable.push({ ...f, verified: false })
+      keep.push({ ...f, verified: false })
     } else if (v.verdict === 'REFUTED') {
       refuted.push({ ...f, refutation: v.reason })
     } else if (v.verdict === 'DOWNGRADE') {
-      informational.push({ ...f, severity: 'MEDIUM', downgradedFrom: f.severity, downgradeReason: v.reason })
+      informational.push({ ...f, severity: downgradeTo[f.severity], downgradedFrom: f.severity, downgradeReason: v.reason, verified: true })
     } else {
-      actionable.push({ ...f, verified: true, verification: v.reason })
+      keep.push({ ...f, verified: true, verification: v.reason })
     }
   }
 }
 for (const f of unverified) actionable.push({ ...f, verified: false })
+for (const f of unverifiedMedium) informational.push({ ...f, verified: false })
+// Keep informational in severity order (MEDIUM before LOW) after the verify results were appended.
+informational.sort((a, b) => RANK[a.severity] - RANK[b.severity])
 
 const downgraded = informational.filter(f => f.downgradedFrom).length
 log(`${actionable.length} actionable, ${refuted.length} refuted, ${downgraded} downgraded, ${informational.length} informational`)
@@ -342,7 +364,13 @@ return {
   informational,
   refuted,
   reviewersSkipped,
-  verify: { cap: VERIFY_CAP, unverifiedBeyondCap: unverified.length, skeptic: skepticDesc },
+  verify: {
+    cap: VERIFY_CAP,
+    unverifiedBeyondCap: unverified.length,
+    mediumCap: MEDIUM_VERIFY_CAP,
+    mediumUnverifiedBeyondCap: unverifiedMedium.length,
+    skeptic: skepticDesc,
+  },
   recheck,
   // The reviewed list, so bin/risk-score --fanout can flag diff files no reviewer covered.
   files,

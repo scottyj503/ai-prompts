@@ -1,5 +1,5 @@
 ---
-description: Run six parallel reviewers on a PR via the review1-fanout Workflow, adversarially verify CRITICAL/HIGH findings, and submit a GitHub review with inline comments
+description: Run six parallel reviewers on a PR via the review1-fanout Workflow, adversarially verify CRITICAL/HIGH/MEDIUM findings, and submit a GitHub review with inline comments
 argument-hint: "<pr-number> [--out <path>] [--no-post] | --update [<pr-number>] [<report-path>]"
 allowed-tools: Bash(gh:*), Bash(git:*), Bash(date:*), Bash(mkdir:*), Bash(~/.claude/bin/risk-score:*), Read, Write, Glob, Grep, Workflow, AskUserQuestion
 ---
@@ -104,15 +104,15 @@ Invoke the **Workflow** tool with the saved orchestration script. This slash com
 
 **Every arg must be a literal value you actually have.** Never pass a placeholder such as `"<diff>"` or `"see Step 1"` — the script interpolates args verbatim into agent prompts, so a placeholder becomes a confusing instruction to six reviewers and the run is wasted. If a value is missing, go back and get it before invoking the workflow.
 
-The workflow runs six specialist reviewers in parallel — functional, code-quality, performance, security, adr-compliance, data-side-effects — each returning schema-validated findings, dedupes them by file:line, checks the diff against the defect-class checklist at `~/.claude/knowledge/defect-classes.md`, then sends each CRITICAL/HIGH finding (up to 10) to one skeptic agent that returns CONFIRMED, REFUTED, or DOWNGRADE.
+The workflow runs six specialist reviewers in parallel — functional, code-quality, performance, security, adr-compliance, data-side-effects — each returning schema-validated findings, dedupes them by file:line, checks the diff against the defect-class checklist at `~/.claude/knowledge/defect-classes.md`, then sends each CRITICAL/HIGH finding (up to 10) and each MEDIUM finding (up to 10 more, a separate cap) to one skeptic agent that returns CONFIRMED, REFUTED, or DOWNGRADE. LOW findings are not verified.
 
 It returns `{ actionable, informational, refuted, reviewersSkipped, verify, recheck }`:
 
 - `actionable` — CRITICAL/HIGH findings that survived verification. Each carries `verified: true` with a `verification` reason, or `verified: false` meaning the skeptic errored or the finding was beyond the verify cap. Treat unverified ones with extra suspicion, but do not drop them.
-- `informational` — MEDIUM/LOW findings. Entries with `downgradedFrom` were CRITICAL/HIGH findings a skeptic judged real but minor; `downgradeReason` says why.
+- `informational` — MEDIUM/LOW findings, MEDIUM first. Each MEDIUM carries `verified: true` with a `verification` reason, or `verified: false` (skeptic errored or beyond the MEDIUM cap). Entries with `downgradedFrom` were judged real but minor by a skeptic: CRITICAL/HIGH → MEDIUM, or MEDIUM → LOW; `downgradeReason` says why. LOW entries without `downgradedFrom` were never verified.
 - `refuted` — findings disproved with cited evidence. Never propose them as PR comments. Always show them so the user can spot-check the refutation.
 - `reviewersSkipped` — reviewers that returned nothing (skipped or errored). If non-empty, say so in the report.
-- `verify` — the cap, how many findings passed through unverified beyond it, and which skeptic model/effort ran.
+- `verify` — the CRITICAL/HIGH cap and `mediumCap`, how many findings passed through unverified beyond each (`unverifiedBeyondCap`, `mediumUnverifiedBeyondCap`), and which skeptic model/effort ran.
 - `recheck` — empty on a first run. In follow-up mode (see **Follow-up** below), one entry per prior finding with `status: RESOLVED | OPEN | WITHDRAWN`, an `authorResponse` of `NONE | FIX_CLAIMED | REBUTTAL | DEFERRED | QUESTION`, a `reason` citing current code, and `checked: false` when the agent errored or the finding was beyond the recheck cap. WITHDRAWN means the author rebutted the finding and the code confirms they were right.
 
 If the Workflow call itself errors, report the error and stop. Do not retry with hand-dispatched agents.
@@ -140,8 +140,9 @@ A1  CRITICAL | src/main/java/Foo.java:42 | Null pointer dereference on unchecked
 A2  HIGH     | terraform/main.tf:15      | S3 bucket missing encryption configuration  | security           | UNVERIFIED (beyond cap)
 
 ## Informational Findings (MEDIUM/LOW)
-I1  MEDIUM   | src/index.ts:1183         | Redundant .map() on input lines             | performance
+I1  MEDIUM   | src/index.ts:1183         | Redundant .map() on input lines             | performance        | verified
 I2  MEDIUM   | src/model/User.java:12    | Status write lacks condition expression     | data-side-effects  | downgraded from HIGH: <downgradeReason>
+I3  LOW      | src/util/Fmt.java:40      | Missing test for empty-string branch         | quality            | downgraded from MEDIUM: <downgradeReason>
 
 ## Refuted by verification (do not post — spot-check)
 R1  HIGH     | src/service/Bar.java:88   | <original description>                      | adr                | <refutation>
@@ -152,8 +153,8 @@ Print the final risk block above the tables, headed `## Risk: <score>/5`. If the
 Rules:
 - The **Refuted** section is mandatory. If nothing was refuted, print the header followed by `none`.
 - If `reviewersSkipped` is non-empty, print `Reviewers that returned nothing: <list>` above the tables.
-- Print one line with the verify summary: cap, unverified-beyond-cap count, and skeptic model/effort.
-- Print the verification reason for each verified actionable finding beneath its row.
+- Print one line with the verify summary: both caps, both unverified-beyond-cap counts, and skeptic model/effort.
+- Print the verification reason for each verified actionable or MEDIUM finding beneath its row.
 
 If there are **zero** findings across all severities (actionable and informational both empty), report: "Clean review — no issues found." Show the refuted section anyway, then continue to Step 3.5 if `--out` was given (an empty review is still a record), and stop after it.
 
@@ -176,7 +177,7 @@ reviewed_at: <timestamp>
 command: /review1
 reviewers: [functional, quality, performance, security, adr, data-side-effects]
 reviewers_skipped: [<from reviewersSkipped, or empty>]
-verify: { cap: <n>, unverified_beyond_cap: <n>, skeptic: "<verify.skeptic>" }
+verify: { cap: <n>, unverified_beyond_cap: <n>, medium_cap: <n>, medium_unverified_beyond_cap: <n>, skeptic: "<verify.skeptic>" }
 counts: { actionable: <n>, informational: <n>, downgraded: <n>, refuted: <n> }
 risk: { pre: <n>, final: <n> }
 posted: pending
@@ -193,7 +194,9 @@ Files reviewed (<n>):
 |---|---|
 | Actionable (CRITICAL/HIGH, verified) | <n> |
 | Actionable (CRITICAL/HIGH, unverified) | <n> |
-| Informational (MEDIUM/LOW) | <n, of which n downgraded> |
+| Informational MEDIUM (verified / unverified) | <n> / <n> |
+| Informational LOW | <n> |
+| Downgraded by verification | <n> |
 | Refuted by verification | <n> |
 
 <If reviewers_skipped is non-empty: one line naming them.>
@@ -217,6 +220,7 @@ Pre-review: <n>/5. Final: <n>/5.
 
 ### I1. MEDIUM — `<file>:<line>` — <source>
 **Finding:** <full description>
+<For MEDIUM:> **Verification:** VERIFIED — <full verification reason> <or> UNVERIFIED — <"skeptic errored" | "beyond MEDIUM verify cap">
 <If downgraded:> **Downgraded from <severity>:** <full downgradeReason>
 
 ## Refuted by Verification (not actionable — spot-check)
@@ -259,14 +263,14 @@ Refuted findings are never resolved or posted.
 
 ## Step 5: Present Proposed Comments for Approval
 
-Display actionable and informational findings using their Step 3 numbers (A1…, I1…), grouped by severity. Pre-select CRITICAL, HIGH, and MEDIUM findings with `[x]`; leave LOW unselected with `[ ]`. MEDIUM is pre-selected because, per the severity guide, it covers pattern inconsistencies, missing tests, and author questions — the comments a human reviewer would leave. Note that MEDIUM findings are not skeptic-verified; mark them so the user can weigh that.
+Display actionable and informational findings using their Step 3 numbers (A1…, I1…), grouped by severity. Pre-select CRITICAL, HIGH, and MEDIUM findings with `[x]`; leave LOW unselected with `[ ]`. MEDIUM is pre-selected because, per the severity guide, it covers pattern inconsistencies, missing tests, and author questions — the comments a human reviewer would leave. MEDIUM findings are skeptic-verified like CRITICAL/HIGH; mark any that are UNVERIFIED (errored or beyond the MEDIUM cap) so the user can weigh that.
 
 ```
 CRITICAL / HIGH (pre-selected, verified unless marked):
 [x] A1 CRITICAL | src/main/java/Foo.java:42 | Null pointer dereference on unchecked input | functional
 [x] A2 HIGH     | terraform/main.tf:15      | S3 bucket missing encryption configuration  | quality+security | UNVERIFIED (beyond cap)
 
-MEDIUM (pre-selected, not verified):
+MEDIUM (pre-selected, verified unless marked):
 [x] I1 MEDIUM   | src/index.ts:1183         | Redundant .map() on input lines             | performance
 [x] I2 MEDIUM   | src/model/User.java:12    | Status write lacks condition expression     | data-side-effects (downgraded from HIGH)
 
@@ -305,7 +309,7 @@ gh api repos/{owner}/{repo}/pulls/{number}/reviews \
   --input - <<'JSON'
 {
   "event": "<EVENT>",
-  "body": "Code review: N comments across M files. Sources: functional, code-quality, performance, security, adr-compliance, data-side-effects reviewers; CRITICAL/HIGH findings adversarially verified.",
+  "body": "Code review: N comments across M files. Sources: functional, code-quality, performance, security, adr-compliance, data-side-effects reviewers; CRITICAL/HIGH/MEDIUM findings adversarially verified.",
   "comments": [
     {
       "path": "<file>",
@@ -335,7 +339,7 @@ Where `<EVENT>` maps from the user's chosen verdict:
 - "Approve" → `"APPROVE"`
 - "Request changes" → `"REQUEST_CHANGES"`
 
-For a verified actionable finding, append `_Verified: <verification reason>_` to the comment body. For a downgraded finding, append `_Downgraded from <severity>: <downgradeReason>_`.
+For a verified actionable or MEDIUM finding, append `_Verified: <verification reason>_` to the comment body. For a downgraded finding, append `_Downgraded from <severity>: <downgradeReason>_`.
 
 **Only include findings whose lines resolved to the diff** (Step 4). For any findings flagged as outside the diff, post them as general PR comments:
 
