@@ -1,0 +1,20 @@
+{
+  "_comment": "Hooks install.sh registers in ~/.claude/settings.json. Each script is in this folder; the event and matcher are the ones it is written for (see each script's header).",
+  "hooks": [
+    {
+      "event": "PreToolUse",
+      "matcher": "Edit|MultiEdit|Write",
+      "script": "guard-messages-md.sh"
+    },
+    {
+      "event": "PreToolUse",
+      "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+      "script": "guard-tmp-writes.sh"
+    },
+    {
+      "event": "PreToolUse",
+      "matcher": "Agent|Task",
+      "script": "guard-slice-agent-model.sh"
+    }
+  ]
+}
