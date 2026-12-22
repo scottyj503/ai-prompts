@@ -4,7 +4,9 @@
 #
 # The sandbox denies writes to /tmp, and the denial has lost reports before (a review written to
 # /tmp/... just vanished). This blocks the write up front, with a pointer to the session scratchpad.
-# The scratchpad itself lives under /private/tmp/claude-<uid>/ and is allowed.
+# The scratchpad itself lives under /private/tmp/claude-<uid>/ and is allowed. When claude starts
+# through shell/claude-tmpdir.zsh it lives in ./.claude-tmp of the launch folder instead, which
+# this hook never blocks.
 #
 # Bash coverage is best-effort: redirects (> >>), tee, --out/-o, and cp/mv whose last argument is
 # under /tmp. Reads from /tmp are not blocked.

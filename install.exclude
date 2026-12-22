@@ -1,0 +1,7 @@
+# Files install.sh does not link, one repo-relative path per line.
+# Use this for agents, commands or skills kept in the repo but deliberately left out of ~/.claude.
+
+agents/deployment-pipeline-orchestrator.md
+agents/routing-agent.md
+agents/terraform-agent.md
+commands/figma-extract.md
