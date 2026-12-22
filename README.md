@@ -549,6 +549,7 @@ Symlinking keeps `~/.claude` in sync with this repo without re-copying. `install
 | `workflows/`, `knowledge/`, `bin/` | `~/.claude/<dir>` | Whole directories: `/review1` uses `~/.claude/workflows/...` and `~/.claude/bin/...`, and track `CLAUDE.md` files import `~/.claude/knowledge/slice-process.md` |
 | `bin/slice-*` | `~/.local/bin/<name>` | The slice commands call `slice-msg`, `slice-snap` and `slice-mutate` by name, so they must be on `PATH` |
 | `hooks/hooks.json` | `hooks` in `~/.claude/settings.json` | Each listed hook is added as a command, with the event and matcher given there |
+| `shell/claude-tmpdir.zsh` | Not linked: you source it from `~/.zshrc` | The installer only checks for it, and for `.claude-tmp/` in your global git ignore file; see [Claude Code temp files](#claude-code-temp-files-in-the-project) |
 
 - **Safe to re-run:** links that are already right are left alone.
 - **It never replaces a real file, or a link that points somewhere else.** It reports those as warnings and moves on.
@@ -556,6 +557,25 @@ Symlinking keeps `~/.claude` in sync with this repo without re-copying. `install
 - **`settings.json` is merged, not rewritten,** and backed up to `settings.json.bak-<time>` before any change. A hook is matched by its script name: a changed matcher is updated, and other hooks are kept.
 - **To add a hook,** put the script in `hooks/`, list it in `hooks/hooks.json`, and re-run the installer.
 - Works with macOS `/bin/bash` 3.2; the settings merge needs `python3`.
+
+### Claude Code temp files in the project
+
+Claude Code keeps each session's scratchpad, sockets and other temp files in the system temp folder: `/tmp`, which on macOS is `/private/tmp`, so they show up as `/private/tmp/claude-<uid>/...`. `shell/claude-tmpdir.zsh` wraps `claude` in a zsh function that sets `CLAUDE_CODE_TMPDIR` to `./.claude-tmp` of the folder you start it in.
+
+```bash
+# ~/.zshrc
+source "$HOME/code/scottyj503/ai/shell/claude-tmpdir.zsh"
+
+# global git ignore (git config --global core.excludesFile, or ~/.config/git/ignore)
+.claude-tmp/
+```
+
+- **Aliases go through it.** An alias such as `alias cl="claude --model ..."` expands to `claude`, which is now the function, so it needs no change. Shell functions that call `claude` do too.
+- **An explicit `CLAUDE_CODE_TMPDIR` wins.** The wrapper only sets it when it is not already set.
+- **It is not cleaned up.** A reboot clears `/private/tmp`, but nothing clears `.claude-tmp/`; delete old ones when you like.
+- **Only your interactive shell uses it.** The IDE extensions, the desktop app and scripts that don't load `~/.zshrc` still use `/tmp`.
+- **`/insights` is not affected.** It reads session history in `~/.claude/projects/` and keeps its data in `~/.claude/usage-data/`.
+- `hooks/guard-tmp-writes.sh` blocks writes to bare `/tmp` either way and never blocks `.claude-tmp/`.
 
 The copy-based installs above skip `bin/`, so `/review1` there prints that `risk-score` is missing and carries on without a score. To get it, copy or link `bin/` to `~/.claude/bin`.
 

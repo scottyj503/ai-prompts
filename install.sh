@@ -15,6 +15,10 @@
 #   bin/slice-*    -> ~/.local/bin/<name>              (commands call them by bare name)
 # and registers each hook listed in hooks/hooks.json.
 #
+# It also checks, and only warns about, two things it does not change: that ~/.zshrc loads
+# shell/claude-tmpdir.zsh (Claude Code temp files in ./.claude-tmp instead of /tmp), and that
+# the global git ignore file lists .claude-tmp/.
+#
 # Safe to re-run: correct links are left alone. It never replaces a real file or a link that points
 # somewhere else; it reports those and moves on. Paths listed in install.exclude are skipped.
 # settings.json is merged, not rewritten, and backed up first.
@@ -36,7 +40,7 @@ for arg in "$@"; do
     --check)    MODE=check ;;
     --dry-run)  MODE=dry ;;
     --no-hooks) HOOKS=no ;;
-    -h|--help)  sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -101,6 +105,21 @@ case ":$PATH:" in
   *) echo "WARN   $LOCALBIN is not on PATH; the slice commands call slice-msg, slice-snap and slice-mutate by name"
      WARNINGS=$((WARNINGS + 1)) ;;
 esac
+
+# Claude Code temp folder: checked only; install.sh never edits shell startup files or git config.
+if [ -f "$HOME/.zshrc" ] && ! grep -qE 'claude-tmpdir\.zsh|CLAUDE_CODE_TMPDIR' "$HOME/.zshrc"; then
+  echo "WARN   ~/.zshrc does not load shell/claude-tmpdir.zsh; Claude Code temp files stay in /tmp. Add:"
+  echo "         source \"$REPO/shell/claude-tmpdir.zsh\""
+  WARNINGS=$((WARNINGS + 1))
+fi
+if command -v git >/dev/null 2>&1; then
+  ignorefile=$(git config --global --path core.excludesFile 2>/dev/null)
+  [ -n "$ignorefile" ] || ignorefile="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
+  if ! { [ -f "$ignorefile" ] && grep -qxE '/?\.claude-tmp/?' "$ignorefile"; }; then
+    echo "WARN   $ignorefile does not list .claude-tmp/; the wrapper's temp folders would show in git status"
+    WARNINGS=$((WARNINGS + 1))
+  fi
+fi
 
 if [ "$HOOKS" = yes ]; then
   if ! command -v python3 >/dev/null 2>&1; then
