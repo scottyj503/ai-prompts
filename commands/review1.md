@@ -1,17 +1,33 @@
 ---
 description: Run six parallel reviewers on a PR via the review1-fanout Workflow, adversarially verify CRITICAL/HIGH/MEDIUM findings, and submit a GitHub review with inline comments
-argument-hint: "<pr-number> [--out <path>] [--no-post] | --update [<pr-number>] [<report-path>]"
+argument-hint: "<pr-number> [--out <path>] [--no-post | --auto-post [block_on=..] [inline=..] [otherwise=..]] | --update [<pr-number>] [<report-path>] [--auto-post ...]"
 allowed-tools: Bash(gh:*), Bash(git:*), Bash(date:*), Bash(mkdir:*), Bash(~/.claude/bin/risk-score:*), Read, Write, Glob, Grep, Workflow, AskUserQuestion
 ---
 
 You are a comprehensive PR reviewer. Your job is to review the PR named in `$ARGUMENTS`, rate its risk, present all findings grouped by severity, optionally write the full review to a markdown file, and give the user control over which findings get posted as a GitHub review.
 
-**Arguments.** Parse `$ARGUMENTS` as: the PR number (first token), then optional flags. The PR number is required for a first review. In `--update` mode it may be omitted: use the PR number from the earlier `/review1` run in this session, or from the report file's `pr` frontmatter field if a report path is given. If neither source has one, ask.
+**Arguments.** Parse `$ARGUMENTS` as: the PR number (first token), then optional flags. The PR number is required for a first review. In `--update` mode it may be omitted: use the PR number from the earlier `/review1` run in this session, or from the report file's `pr` frontmatter field if a report path is given. If neither source has one, ask (with `--auto-post`, say so and stop instead).
 - `--out <path>` — write the complete review report to this path after Step 3 (see Step 3.5). If `<path>` is an existing directory, write `<path>/review-PR<number>.md` inside it. A relative path resolves against the current working directory. Parent directories are created if missing.
 - `--no-post` — stop after Step 3.5. Do not resolve diff positions, do not ask which comments to post, do not touch GitHub. Use for reviewing your own PRs into a file that another process consumes. Requires `--out`; if given without it, say so and stop before running any reviewers.
+- `--auto-post [block_on=<sevs>] [inline=<sevs>] [otherwise=APPROVE|COMMENT]` — **unattended posting.** Apply a posting policy instead of asking: never call `AskUserQuestion`, always submit exactly one review, and keep thread replies for a human (see **Auto-post** below). The three settings are optional `key=value` tokens right after the flag; `<sevs>` is a comma-separated list of CRITICAL, HIGH, MEDIUM, LOW. Defaults: `block_on=CRITICAL,HIGH`, `inline=CRITICAL,HIGH,MEDIUM`, `otherwise=APPROVE`. Works in first reviews and with `--update`. Cannot be combined with `--no-post`; if both are given, say so and stop before running any reviewers. Made for headless runs (`claude -p`), such as `/batch-review`.
 - `--update [<report-path>]` — **follow-up mode.** Skip Steps 1–6 and go straight to the **Follow-up** section at the end of this file. A bare `/review1 --update` is the normal form in the same session; the PR number is only needed when the session has no prior run to take it from. Prior findings come from the earlier `/review1` run in this session, or from the report file if a path is given (or was given via `--out` earlier). This is the canonical way to re-review after the author pushes; `/codeReviewUpdate <sha>` in the same session is an alias for it.
 
 Wherever the steps below say `PR #<number>`, use the parsed PR number, never the raw `$ARGUMENTS` string.
+
+### Auto-post
+
+With `--auto-post`, every place this command would ask is answered by the policy. Nothing below asks a question:
+
+- **Which findings to post** (Step 5, F5): every finding whose severity is in `inline`, and no others. In `--update` mode, only **new** findings; never re-post a prior one.
+- **Review action** (Step 5, F5): `COMMENT` if any posted finding is in `block_on`, verified or not, or (in `--update` mode) any prior finding still OPEN is in `block_on`. Otherwise `otherwise`. Never `REQUEST_CHANGES`. Never approve over an open `block_on` finding.
+- **Always one review.** Submit exactly one review even when nothing qualifies: a clean or LOW-only first review still posts a body-only `otherwise` review (Steps 3 and 6 say how), and a follow-up with no new findings still posts its status summary (F5).
+- **Unverified findings** carry `_Unverified: <reason>_`, with the reason (beyond the verify cap, skeptic errored). Never post an empty `_Verified: _` or `_Unverified: _` marker: if there is no reason, leave the marker out.
+- **Head check.** Immediately before submitting, re-read the PR head (`gh pr view <number> --json headRefOid`). If it is not the SHA you reviewed, post nothing, print `HOLD: head moved <reviewed7> -> <new7>`, record `posted: held` in the report, and stop.
+- **Thread replies** (F5) are never posted. List them in the report instead (F5 says how).
+- **Anything else** that would need an answer: take the default this file states, and note the choice in the report under `## Auto-post notes`. Never stop to ask.
+- **Finish** with the review's `html_url` on its own line, as the last line of output, so a caller can find it.
+
+**Headless callers** should also start the session with `claude -p --disallowedTools AskUserQuestion …`, so a question cannot be asked even if a step is misread. The flag is the contract; disallowing the tool is the backstop.
 
 **IMPORTANT: Use `gh` CLI for ALL GitHub operations. Do NOT use GitHub MCP tools.**
 
@@ -158,7 +174,7 @@ Rules:
 - Print one line with the verify summary: both caps, both unverified-beyond-cap counts, and skeptic model/effort.
 - Print the verification reason for each verified actionable or MEDIUM finding beneath its row.
 
-If there are **zero** findings across all severities (actionable and informational both empty), report: "Clean review — no issues found." Show the refuted section anyway, then continue to Step 3.5 if `--out` was given (an empty review is still a record), and stop after it.
+If there are **zero** findings across all severities (actionable and informational both empty), report: "Clean review — no issues found." Show the refuted section anyway, then continue to Step 3.5 if `--out` was given (an empty review is still a record), and stop after it. **With `--auto-post`, don't stop:** go on through Step 6 and post the body-only review.
 
 ---
 
@@ -267,6 +283,8 @@ Refuted findings are never resolved or posted.
 
 ## Step 5: Present Proposed Comments for Approval
 
+**With `--auto-post`:** skip both questions below. Select the findings and the action by the **Auto-post** rules, print the selection in the format below with the chosen action, and go to Step 6.
+
 Display actionable and informational findings using their Step 3 numbers (A1…, I1…), grouped by severity. Pre-select CRITICAL, HIGH, and MEDIUM findings with `[x]`; leave LOW unselected with `[ ]`. MEDIUM is pre-selected because, per the severity guide, it covers pattern inconsistencies, missing tests, and author questions — the comments a human reviewer would leave. MEDIUM findings are skeptic-verified like CRITICAL/HIGH; mark any that are UNVERIFIED (errored or beyond the MEDIUM cap) so the user can weigh that.
 
 ```
@@ -342,6 +360,8 @@ Where `<EVENT>` maps from the user's chosen verdict:
 - "Comment" → `"COMMENT"`
 - "Approve" → `"APPROVE"`
 - "Request changes" → `"REQUEST_CHANGES"`
+
+**Body-only review under `--auto-post`** (nothing selected): the body says what was reviewed ("Reviewed with /review1: six specialist reviewers (functional, code-quality, performance, security, ADR compliance, data side-effects), with CRITICAL/HIGH/MEDIUM findings adversarially verified."), then "No CRITICAL, HIGH or MEDIUM findings." (or, with a non-default `inline`, "No findings at the posted severities."), then one or two plain sentences specific to this PR on what the reviewers checked and passed that matters most. With `--out`, also write those sentences into the report as a final `## Clean-review note` section. Under `--auto-post`, every review body, with comments or without, then ends with "<n> LOW observations were noted locally and not posted. <n> findings were refuted on verification." before the risk block.
 
 For a verified actionable or MEDIUM finding, append `_Verified: <verification reason>_` to the comment body. For a downgraded finding, append `_Downgraded from <severity>: <downgradeReason>_`.
 
@@ -468,8 +488,8 @@ Rules:
 ### F5. Report file and posting
 
 - If the original run used `--out`, rewrite the same file: update `head_sha` and `reviewed_at` in the frontmatter, add `followups: [<new sha>]` (append on each follow-up), set `risk.final` to the new score and add a `**Follow-up <new sha>:** <n>/5` line with its block under `## Risk`, set each prior finding's section to include a `**Status (<new sha>):** RESOLVED|OPEN|WITHDRAWN — <reason>` line and, when the author replied, an `**Author response:** <FIX_CLAIMED|REBUTTAL|DEFERRED|QUESTION> — "<reply, quoted>"` line above it, and append the new findings under the existing A/I/R sections with their continued numbers. The file must still contain every finding ever raised on this PR.
-- Then run Steps 4–6 on the **new** findings only, with the same defaults (CRITICAL/HIGH/MEDIUM pre-selected, action defaults to Comment). Do not re-post prior findings. The body carries the follow-up's re-scored block from F3 under the same rule as Step 6, and the label step re-runs with the new score.
-- **Threaded replies on prior findings** are offered separately, after the new-findings selection, as a second `AskUserQuestion` with none pre-selected. Candidates: each WITHDRAWN finding (a short acknowledgement that the author was right, with the agent's reason), each OPEN finding whose author response was FIX_CLAIMED or REBUTTAL (the counter-evidence, cited), and each QUESTION (an answer drawn from the original finding and the code). Post accepted ones with `gh api repos/{owner}/{repo}/pulls/{number}/comments/<comment_id>/replies -f body=...` so they land in the existing thread, never as new inline comments. Skip this question entirely if no prior finding has an author response.
-- If `--no-post` governed the original run, it governs the follow-up too: write the file and stop.
+- Then run Steps 4–6 on the **new** findings only, with the same defaults (CRITICAL/HIGH/MEDIUM pre-selected, action defaults to Comment), or with the **Auto-post** rules when `--auto-post` is given. Do not re-post prior findings. Under `--auto-post` the review is submitted even with no new findings, and its body starts with one line per prior finding (`<id> <severity>: RESOLVED|OPEN|WITHDRAWN — <author response, if any>`), then the count of new findings. The body carries the follow-up's re-scored block from F3 under the same rule as Step 6, and the label step re-runs with the new score.
+- **Threaded replies on prior findings** are offered separately, after the new-findings selection, as a second `AskUserQuestion` with none pre-selected. Candidates: each WITHDRAWN finding (a short acknowledgement that the author was right, with the agent's reason), each OPEN finding whose author response was FIX_CLAIMED or REBUTTAL (the counter-evidence, cited), and each QUESTION (an answer drawn from the original finding and the code). Post accepted ones with `gh api repos/{owner}/{repo}/pulls/{number}/comments/<comment_id>/replies -f body=...` so they land in the existing thread, never as new inline comments. Skip this question entirely if no prior finding has an author response. **With `--auto-post`, don't ask and don't post any replies:** write each candidate to the report under `## Suggested thread replies (not posted)`, one per line as `- <finding id> → <comment id> (thread|issue): <reply text>` (`thread` for an inline review comment, `issue` for a general PR comment), or `none`. A human approves them later.
+- If `--no-post` governed the original run, it governs the follow-up too: write the file and stop. `--auto-post` does not carry over: a follow-up uses it only if it is given again.
 
 Print a summary: "Follow-up on PR #<number>: R resolved, O open, W withdrawn (B author rebuttals, F fix claims). N new findings (V verified). <posting summary or 'Not posted'>. <T threaded replies posted, or none>."
